@@ -1,0 +1,186 @@
+CREATE TABLE activity (
+	id SERIAL NOT NULL, 
+	at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	who VARCHAR(80), 
+	team VARCHAR(40), 
+	msg TEXT, 
+	PRIMARY KEY (id)
+);
+CREATE INDEX ix_activity_at ON activity (at);
+ALTER TABLE activity ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE bom_rows (
+	id SERIAL NOT NULL, 
+	fg VARCHAR(200) NOT NULL, 
+	item VARCHAR(200), 
+	rm VARCHAR(200) NOT NULL, 
+	dept VARCHAR(200), 
+	component VARCHAR(200), 
+	qty FLOAT NOT NULL, 
+	PRIMARY KEY (id)
+);
+ALTER TABLE bom_rows ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE boms (
+	fg_key VARCHAR(200) NOT NULL, 
+	sku VARCHAR(200) NOT NULL, 
+	name VARCHAR(200), 
+	comps JSONB NOT NULL, 
+	sub_assembly BOOLEAN DEFAULT false NOT NULL, 
+	PRIMARY KEY (fg_key)
+);
+ALTER TABLE boms ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE counters (
+	name VARCHAR(40) NOT NULL, 
+	n INTEGER NOT NULL, 
+	PRIMARY KEY (name)
+);
+ALTER TABLE counters ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE items (
+	id SERIAL NOT NULL, 
+	priority INTEGER NOT NULL, 
+	plant VARCHAR(20) NOT NULL, 
+	sku VARCHAR(200) NOT NULL, 
+	name VARCHAR(200), 
+	channel VARCHAR(120), 
+	po VARCHAR(120) DEFAULT '' NOT NULL, 
+	rate FLOAT, 
+	plan INTEGER DEFAULT '0' NOT NULL, 
+	draft INTEGER DEFAULT '0' NOT NULL, 
+	released INTEGER DEFAULT '0' NOT NULL, 
+	open INTEGER DEFAULT '0' NOT NULL, 
+	reserved INTEGER DEFAULT '0' NOT NULL, 
+	dispatched INTEGER DEFAULT '0' NOT NULL, 
+	ordered INTEGER DEFAULT '0' NOT NULL, 
+	bom JSONB NOT NULL, 
+	PRIMARY KEY (id)
+);
+CREATE INDEX ix_items_sku ON items (sku);
+ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE materials (
+	id SERIAL NOT NULL, 
+	plant VARCHAR(20) NOT NULL, 
+	key VARCHAR(200) NOT NULL, 
+	code VARCHAR(200), 
+	name VARCHAR(200), 
+	unit VARCHAR(40), 
+	on_hand FLOAT DEFAULT '0' NOT NULL, 
+	in_transit FLOAT DEFAULT '0' NOT NULL, 
+	PRIMARY KEY (id), 
+	UNIQUE (plant, key)
+);
+ALTER TABLE materials ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE meta (
+	key VARCHAR(40) NOT NULL, 
+	value JSONB NOT NULL, 
+	PRIMARY KEY (key)
+);
+ALTER TABLE meta ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE orders (
+	id SERIAL NOT NULL, 
+	no VARCHAR(20) NOT NULL, 
+	ref VARCHAR(120), 
+	sku VARCHAR(200), 
+	name VARCHAR(200), 
+	qty INTEGER, 
+	rate FLOAT, 
+	amount FLOAT, 
+	distributor VARCHAR(120), 
+	status VARCHAR(20), 
+	placed_at TIMESTAMP WITH TIME ZONE, 
+	dispatched_at TIMESTAMP WITH TIME ZONE, 
+	lines JSONB, 
+	PRIMARY KEY (id), 
+	UNIQUE (no), 
+	UNIQUE (ref)
+);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE plan_rows (
+	id SERIAL NOT NULL, 
+	plant VARCHAR(20), 
+	sku VARCHAR(200), 
+	q INTEGER, 
+	channel VARCHAR(120), 
+	po VARCHAR(120), 
+	rate FLOAT, 
+	PRIMARY KEY (id)
+);
+ALTER TABLE plan_rows ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE requests (
+	id SERIAL NOT NULL, 
+	no VARCHAR(20) NOT NULL, 
+	plant VARCHAR(20), 
+	key VARCHAR(200), 
+	name VARCHAR(200), 
+	unit VARCHAR(40), 
+	qty FLOAT, 
+	status VARCHAR(20), 
+	raised_at TIMESTAMP WITH TIME ZONE, 
+	raised_by VARCHAR(80), 
+	shipped_at TIMESTAMP WITH TIME ZONE, 
+	received FLOAT DEFAULT '0', 
+	received_at TIMESTAMP WITH TIME ZONE, 
+	PRIMARY KEY (id), 
+	UNIQUE (no)
+);
+ALTER TABLE requests ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE users (
+	id SERIAL NOT NULL, 
+	name VARCHAR(80) NOT NULL, 
+	email VARCHAR(160) NOT NULL, 
+	role VARCHAR(20) NOT NULL, 
+	plant VARCHAR(20) DEFAULT 'Both' NOT NULL, 
+	active BOOLEAN DEFAULT true NOT NULL, 
+	password_hash VARCHAR(100) NOT NULL, 
+	last_seen TIMESTAMP WITH TIME ZONE, 
+	PRIMARY KEY (id), 
+	UNIQUE (email)
+);
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE bookings (
+	id SERIAL NOT NULL, 
+	no VARCHAR(20) NOT NULL, 
+	item_id INTEGER NOT NULL, 
+	sku VARCHAR(200), 
+	qty INTEGER, 
+	customer VARCHAR(80), 
+	source VARCHAR(20), 
+	type VARCHAR(20), 
+	allocated INTEGER DEFAULT '0', 
+	sent INTEGER DEFAULT '0', 
+	created_at TIMESTAMP WITH TIME ZONE, 
+	expires_at TIMESTAMP WITH TIME ZONE, 
+	state VARCHAR(20), 
+	distributor VARCHAR(120), 
+	PRIMARY KEY (id), 
+	UNIQUE (no), 
+	FOREIGN KEY(item_id) REFERENCES items (id) ON DELETE CASCADE
+);
+CREATE INDEX ix_bookings_item_id ON bookings (item_id);
+ALTER TABLE bookings ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE lots (
+	id SERIAL NOT NULL, 
+	no VARCHAR(20) NOT NULL, 
+	item_id INTEGER NOT NULL, 
+	qty INTEGER NOT NULL, 
+	stage INTEGER DEFAULT '0' NOT NULL, 
+	eta VARCHAR(10) NOT NULL, 
+	plant VARCHAR(20), 
+	started_at TIMESTAMP WITH TIME ZONE, 
+	PRIMARY KEY (id), 
+	UNIQUE (no), 
+	FOREIGN KEY(item_id) REFERENCES items (id) ON DELETE CASCADE
+);
+CREATE INDEX ix_lots_item_id ON lots (item_id);
+ALTER TABLE lots ENABLE ROW LEVEL SECURITY;
+

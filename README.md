@@ -22,7 +22,11 @@ DMS ◀── /api/dms/* ── open-pool stock, distributor orders, pre-booking
 1. Create a project in Supabase.
 2. Go to **Project settings → Database → Connection string**. Copy the **Session pooler** URI (port 5432) and put in your database password.
    The direct connection (`db.<ref>.supabase.co`) also works where IPv6 is available.
-3. That's it. The API creates its tables on first start. The SQL needs no extensions.
+3. That's it. The API creates its tables on first start; `backend/schema.sql` is the same schema if you prefer to run it in the SQL editor. No extensions are needed.
+
+Row level security is switched on for every table with no policies. That closes Supabase's public REST API, which this app does not use. The API connects as the database owner, so it is not affected. Supabase's advisor will list "RLS enabled, no policy" as info: that is intended.
+
+Put the API on Render in the same part of the world as the database (each screen makes several queries).
 
 Every change runs in one transaction under a Postgres advisory lock, so two people pressing buttons at once can never double-count stock.
 The prepared-statement cache is switched off, so the Supabase pooler works.

@@ -107,6 +107,10 @@ def connect(url=None):
 async def create_tables():
     async with engine.begin() as c:
         await c.run_sync(md.create_all)
+        # Supabase publishes the public schema through its REST API. The app talks to Postgres directly,
+        # so row level security with no policies keeps every table closed to that API.
+        for t in md.sorted_tables:
+            await c.execute(text(f'ALTER TABLE {t.name} ENABLE ROW LEVEL SECURITY'))
 
 
 def now():
