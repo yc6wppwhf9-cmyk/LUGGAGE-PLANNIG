@@ -1,0 +1,154 @@
+import { useState } from 'react'
+import { api } from '../api'
+import { useAuth } from '../auth'
+import { Chips, Empty, Fg, Head, Kpis, Loading, Panel, Pill, Search, contains, day, fmt, today, useData, useUi } from '../ui'
+
+// ------------------------------------------------------------------ start batches
+
+export function Start() {
+  const state = useData('/overview')
+  const { can, user } = useAuth()
+  const { run, ask } = useUi()
+  const [plant, setPlant] = useState(user.plant === 'B15' || user.plant === 'Cosmus' ? user.plant : 'All')
+  const [show, setShow] = useState('To start')
+  const [q, setQ] = useState('')
+
+  async function start(x) {
+    const max = Math.min(x.to_start, x.can_make)
+    const v = await ask({
+      title: `Start a batch · ${x.sku}`, text: `${x.name} at ${x.plant}. ${fmt(x.to_start)} packs still to start; material allows ${fmt(x.can_make)}. Starting uses the components from plant stock.`,
+      fields: [
+        { name: 'qty', label: 'Packs', type: 'number', value: max, min: 1, max, step: 1 },
+        { name: 'eta', label: 'Target packing date', type: 'date', value: today(7), min: today() },
+      ], ok: 'Start batch',
+    })
+    if (v) run(() => api.post(`/plan/${x.id}/start`, v))
+  }
+
+  return (
+    <Loading state={state}>{(d) => {
+      const all = d.items.filter((x) => plant === 'All' || x.plant === plant)
+      const rows = all.filter((x) => (show === 'All' || x.to_start > 0) && contains(q, x.sku, x.name, x.po))
+      const sum = (k) => all.reduce((a, x) => a + x[k], 0)
+      const canNow = all.reduce((a, x) => a + Math.min(x.to_start, x.can_make), 0)
+      return (
+        <>
+          <Head title="Start batches" text="Start work in plan order. Each line can start only as many packs as the plant's stock allows.">
+            <Chips value={plant} options={['All', 'B15', 'Cosmus']} onChange={setPlant} />
+          </Head>
+          <Kpis items={[
+            { label: 'Still to start', value: fmt(sum('to_start')), hi: true },
+            { label: 'Material allows now', value: fmt(canNow), sub: 'each line on its own' },
+            { label: 'In process', value: fmt(sum('in_process') - sum('packed')) },
+            { label: 'Packed', value: fmt(sum('packed')), sub: 'waiting for barcode' },
+            { label: 'Produced', value: fmt(sum('produced')) },
+          ]} />
+          <Panel title="Plan lines" acts={<><Chips value={show} options={['To start', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}
+            note="'Material allows' looks at one line at a time. Lines share components, so FG-wise shortage shows what is left after higher-priority lines.">
+            {rows.length ? (
+              <div className="scroll"><table>
+                <thead><tr><th>#</th><th>Plant</th><th>FG INV</th><th>Goes to</th><th className="n">Plan</th><th className="n">To start</th>
+                  <th className="n">Material allows</th><th>Limited by</th><th className="n">In process</th><th className="n">Produced</th><th /></tr></thead>
+                <tbody>{rows.map((x) => (
+                  <tr key={x.id}>
+                    <td>{x.priority}</td><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td><td>{x.po || 'DMS open pool'}</td>
+                    <td className="n">{fmt(x.plan)}</td><td className="n">{fmt(x.to_start)}</td>
+                    <td className="n" style={{ color: x.to_start && x.can_make < x.to_start ? 'var(--bad)' : undefined, fontWeight: 600 }}>{fmt(x.can_make)}</td>
+                    <td style={{ whiteSpace: 'normal', maxWidth: 240 }}><small>{x.to_start ? x.limited_by.slice(0, 2).join(', ') + (x.limited_by.length > 2 ? ` +${x.limited_by.length - 2}` : '') : '—'}</small></td>
+                    <td className="n">{fmt(x.in_process)}</td><td className="n">{fmt(x.produced)}</td>
+                    <td><div className="row-acts">{can('produce') && x.to_start > 0 && (
+                      <button disabled={!x.can_make} onClick={() => start(x)} title={x.can_make ? '' : 'Not enough material'}>Start</button>
+                    )}</div></td>
+                  </tr>
+                ))}</tbody>
+              </table></div>
+            ) : <Empty>{all.length ? 'Every line has started.' : 'No plan loaded yet.'}</Empty>}
+          </Panel>
+        </>
+      )
+    }}</Loading>
+  )
+}
+
+// ------------------------------------------------------------------ work in progress
+
+export function Wip() {
+  const state = useData('/lots')
+  const { can } = useAuth()
+  const { run } = useUi()
+  const [plant, setPlant] = useState('All')
+  const now = today()
+  return (
+    <Loading state={state}>{(d) => {
+      const rows = d.rows.filter((l) => plant === 'All' || l.plant === plant)
+      const lanes = d.stages.slice(0, 3)
+      const late = rows.filter((l) => l.stage < 3 && l.eta < now)
+      return (
+        <>
+          <Head title="Work in progress" text="Move each batch on as it finishes a stage. Packed batches go to Barcode & release.">
+            <Chips value={plant} options={['All', 'B15', 'Cosmus']} onChange={setPlant} />
+          </Head>
+          <Kpis items={[
+            ...lanes.map((s, i) => ({ label: s, value: fmt(rows.filter((l) => l.stage === i).reduce((a, l) => a + l.qty, 0)), sub: `${rows.filter((l) => l.stage === i).length} batches`, hi: i === 0 })),
+            { label: 'Overdue', value: fmt(late.length), sub: 'past target date' },
+          ]} />
+          <section className="panel">
+            <div className="board">
+              {lanes.map((s, i) => {
+                const ls = rows.filter((l) => l.stage === i)
+                return (
+                  <div className="lane" key={s}>
+                    <h3>{s} <Pill>{ls.length}</Pill></h3>
+                    {ls.map((l) => (
+                      <div className="ticket" key={l.no}>
+                        <div className="row"><b>{l.no}</b>{l.eta < now ? <Pill tone="bad">Due {day(l.eta)}</Pill> : <span>Due {day(l.eta)}</span>}</div>
+                        <div><b>{l.sku}</b><small>{l.name}</small></div>
+                        <div className="row"><span>{fmt(l.qty)} packs · {l.plant}</span><span>{l.goes_to}</span></div>
+                        {can('produce') && <button className="alt" onClick={() => run(() => api.post(`/lots/${l.no}/move`))}>Move to {d.stages[i + 1]}</button>}
+                      </div>
+                    ))}
+                    {!ls.length && <small style={{ padding: '4px' }}>Nothing here.</small>}
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        </>
+      )
+    }}</Loading>
+  )
+}
+
+// ------------------------------------------------------------------ barcode and release
+
+export function Release() {
+  const state = useData('/lots')
+  const { can } = useAuth()
+  const { run, ask } = useUi()
+  return (
+    <Loading state={state}>{(d) => {
+      const rows = d.rows.filter((l) => l.stage === 3)
+      return (
+        <>
+          <Head title="Barcode & release" text="Barcoded packs become finished goods. PO lines are reserved for their customer; open-pool packs fill waiting DMS bookings first, then go on sale on the DMS." />
+          <Kpis items={[{ label: 'Packed batches', value: fmt(rows.length), hi: true }, { label: 'Packs to barcode', value: fmt(rows.reduce((a, l) => a + l.qty, 0)) }]} />
+          <Panel title="Packed, waiting for barcode">
+            {rows.length ? (
+              <div className="scroll"><table>
+                <thead><tr><th>Batch</th><th>Plant</th><th>FG INV</th><th className="n">Packs</th><th>Goes to</th><th /></tr></thead>
+                <tbody>{rows.map((l) => (
+                  <tr key={l.no}><td>{l.no}</td><td>{l.plant}</td><td><Fg sku={l.sku} name={l.name} /></td><td className="n">{fmt(l.qty)}</td><td>{l.owner}</td>
+                    <td><div className="row-acts">{can('produce') && <button onClick={async () => {
+                      const v = await ask({ title: `Barcode ${l.no}`, text: `${l.name} · ${fmt(l.qty)} packs packed. Release part of it if only some are barcoded.`,
+                        fields: [{ name: 'qty', label: 'Packs barcoded', type: 'number', value: l.qty, min: 1, max: l.qty, step: 1 }], ok: 'Release' })
+                      if (v) run(() => api.post(`/lots/${l.no}/barcode`, v))
+                    }}>Barcode</button>}</div></td></tr>
+                ))}</tbody>
+              </table></div>
+            ) : <Empty>No packed batches waiting.</Empty>}
+          </Panel>
+        </>
+      )
+    }}</Loading>
+  )
+}

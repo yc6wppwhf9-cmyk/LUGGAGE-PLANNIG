@@ -1,0 +1,119 @@
+# High Spirit · Luggage operations
+
+Monthly planning, plant stock, production, sales and dispatch for luggage, for High Spirit Commercial Ventures Pvt Ltd.
+Distributors keep ordering through the existing **DMS**. The DMS reads luggage stock from this app and sends luggage orders back to it.
+
+```
+Planning ─ BOM + plant stock + plan (Excel) ─▶ material plan, FG-wise shortage, requests
+Warehouse ─ ships/receives material, counts stock, dispatches POs, bookings and DMS orders
+Production ─ starts batches (uses stock) → Shell moulding → Assembly → Packing → Packed → barcode
+Sales ─ holds (expire automatically) and bookings on ready or incoming stock
+DMS ◀── /api/dms/* ── open-pool stock, distributor orders, pre-bookings
+```
+
+| Part | Stack | Host |
+|---|---|---|
+| `backend/` | FastAPI · SQLAlchemy 2 (async) · asyncpg | Render (or any Python host) |
+| database | PostgreSQL | Supabase |
+| `frontend/` | React 18 · Vite · React Router | Vercel |
+
+## 1. Database (Supabase)
+
+1. Create a project in Supabase.
+2. Go to **Project settings → Database → Connection string**. Copy the **Session pooler** URI (port 5432) and put in your database password.
+   The direct connection (`db.<ref>.supabase.co`) also works where IPv6 is available.
+3. That's it. The API creates its tables on first start. The SQL needs no extensions.
+
+Every change runs in one transaction under a Postgres advisory lock, so two people pressing buttons at once can never double-count stock.
+The prepared-statement cache is switched off, so the Supabase pooler works.
+
+## 2. API (`backend/`)
+
+```bash
+cd backend
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+cp .env.example .env        # fill in DATABASE_URL, SECRET_KEY, DMS_KEY, ADMIN_*
+uvicorn app.main:app --reload --env-file .env
+```
+
+The first start creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. That only happens while there are no users. Then sign in and add the team under **Admin → Team**.
+
+**Render:** create a Web Service with root directory `backend`.
+- Build command: `pip install -r requirements.txt`
+- Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- Environment variables: those in `.env.example`, with `ENV=production`.
+
+### Roles
+
+| Role | Can |
+|---|---|
+| planning | load BOM and plan, change and send the plan, request material |
+| warehouse | load stock counts, ship/receive material, receipts, dispatch |
+| production | start batches, move stages, barcode |
+| sales | holds and bookings |
+| viewer | look only |
+| admin | everything, plus team, settings and clearing the month |
+
+## 3. Web app (`frontend/`)
+
+```bash
+cd frontend
+npm install
+npm run dev                 # http://localhost:5173, /api is proxied to :8000
+```
+
+**Vercel:** import the repo with root directory `frontend` and the Vite framework preset.
+- Set `VITE_API_URL` to the API's URL.
+- Add that Vercel URL to the API's `CORS_ORIGINS`.
+- `vercel.json` already sends every path to the app.
+
+## 4. Excel formats
+
+Download templates from **Planning → Monthly inputs**. Every sheet in a file is read. Sheets without the columns (such as a "SKU list") are ignored. All row problems are reported at once.
+
+| File | Columns |
+|---|---|
+| BOM | `FG INV` · `ITEM_NAME` · `RM INV` · `DEPARTMENT` · `COMPONENT NAME` · `COMPONENT_QUANTITY` |
+| Plant stock (B15, Cosmus) | `Component Code` · `Component` · `Unit` · `Available` |
+| Plan | `Plant` · `FG INV` · `Planned packs` · optional `Channel` · `PO` · `Rate` |
+
+BOM details:
+- `SKU` and `MFG INV` are accepted for `FG INV`.
+- BASIC / BARCODE / MAKING rows are skipped.
+- Sub-assemblies such as shells are exploded into their materials.
+- The same RM in two departments adds up.
+
+Plan details:
+- A blank PO (or `STOCK` / `OPEN`) means the open pool. Those packs go on sale on the DMS.
+- A line with a PO is reserved for that customer.
+
+Stock details: before the month starts, a stock file is the plant's opening stock. After that it is a stock count that sets on-hand.
+
+## 5. DMS integration
+
+Every call sends the header `X-Luggage-Key: <DMS_KEY>`.
+
+| Call | Purpose |
+|---|---|
+| `GET /api/dms/stock` | `{version, at, sync_on, min_order, skus:[{sku, name, rate, open, incoming, next_ready}]}`. "Ready stock" = `open`, "Arriving soon" = `incoming`. Poll it, or reload when `version` changes. |
+| `POST /api/dms/orders` `{sku, qty, distributor, ref}` | Places an order from ready stock. Send the DMS order id as `ref`: a retry with the same `ref` returns the same order and never doubles. |
+| `POST /api/dms/orders/{no}/cancel?distributor=` | Cancels while still processing. Packs go back on sale. |
+| `GET /api/dms/orders?distributor=` | The distributor's luggage orders and their status. |
+| `POST /api/dms/bookings` `{sku, qty, distributor}` | Pre-books incoming stock. It fills automatically, oldest first, as packs are barcoded. |
+| `GET /api/dms/bookings?distributor=` | The distributor's pre-bookings. |
+
+On the DMS side, luggage SKUs should come from `/api/dms/stock` instead of the ERP stock import.
+Those DMS changes are a separate step, done in the DMS repository.
+
+## 6. Tests
+
+The tests need a disposable Postgres database. They drop and recreate every table.
+
+```bash
+cd backend
+TEST_DATABASE_URL=postgresql://postgres@localhost:5432/luggage_test pytest -q
+```
+
+They cover file parsing, roles, a full month from upload to dispatch, bookings on incoming stock, and stock counts.
+A consistency check after every step confirms produced = open + held + to ship + dispatched.
