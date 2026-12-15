@@ -1,0 +1,30 @@
+# Render Blueprint: New → Blueprint → pick this repo. Fill the values marked sync:false when asked.
+services:
+  - type: web
+    name: luggage-api
+    runtime: python
+    region: singapore          # closest Render region to Supabase Mumbai
+    plan: starter              # free sleeps after 15 min idle; starter stays awake
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.1
+      - key: ENV
+        value: production
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DMS_KEY
+        generateValue: true
+      - key: DATABASE_URL       # Supabase → Connect → Session pooler URI
+        sync: false
+      - key: CORS_ORIGINS       # your Vercel URL, e.g. https://luggage-ops.vercel.app
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        value: Admin

@@ -43,7 +43,7 @@ uvicorn app.main:app --reload --env-file .env
 
 The first start creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. That only happens while there are no users. Then sign in and add the team under **Admin → Team**.
 
-**Render:** create a Web Service with root directory `backend`.
+**Render:** easiest is **New → Blueprint** with this repo (`render.yaml` fills in everything except the values it asks for). Or create a Web Service with root directory `backend`.
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
 - Environment variables: those in `.env.example`, with `ENV=production`.
