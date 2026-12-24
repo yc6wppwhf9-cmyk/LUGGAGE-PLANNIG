@@ -54,3 +54,20 @@ def test_old_xls_refused():
 def test_missing_columns_message():
     with pytest.raises(UserError, match='Missing columns: Plant, Planned packs'):
         parse_upload('plan', 'p.csv', b'FG INV\nINV1\n')
+
+
+def test_stock_with_code_in_component_and_a_name_column():
+    """ERP export layout: Component = code, Material name = the name."""
+    data = xlsx({'s': [['Component', 'Unit', 'Available', 'Material name'],
+                       ['INV32866', 'Mtr', 193.5, 'Bopp Tape (MTR) Plain 18MM 45MTR']]})
+    rows, _ = parse_upload('stock', 's.xlsx', data)
+    assert rows[0]['code'] == 'INV32866' and rows[0]['component'] == 'Bopp Tape (MTR) Plain 18MM 45MTR'
+
+
+def test_packing_list_without_headers_or_invoice_layout():
+    import pytest
+    from app.errors import UserError
+    from app.parsing import parse_upload
+    from .conftest import xlsx
+    with pytest.raises(UserError, match='DESCRIPTION and QUANTITY'):
+        parse_upload('packing', 'p.xlsx', xlsx({'s': [['Foo', 'Bar'], [1, 2]]}))

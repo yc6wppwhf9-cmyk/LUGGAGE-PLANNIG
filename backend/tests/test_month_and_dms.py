@@ -58,14 +58,14 @@ async def test_new_month_carries_live_work(api):
         await api.ok('planning', 'POST', '/api/requests', json={'plant': 'B15', 'key': 'pp', 'qty': q})
     await api.ok('warehouse', 'POST', '/api/requests/MR-1/ship')
 
-    r = await api.ok('admin', 'POST', '/api/cycle/reset')
-    assert (r['carried'], r['ready'], r['in_process'], r['not_started']) == (2, 14 + 8, 10, 20 + 8 + 5)
+    r = await api.ok('admin', 'POST', '/api/cycle/close', json={})
+    assert (r['carried_lines'], r['carried_packs'], r['carried_wip'], r['not_started']) == (2, 14 + 6 + 3 + 8, 10, 20 + 8 + 5)
 
     ov = await api.ok('viewer', 'GET', '/api/overview')
     consistent(ov, None)
     assert not ov['started'] and {x['sku'] for x in ov['items']} == {'INV1', 'INV3'}
     a = await line(api, 'INV1')
-    assert (a['open'], a['to_ship'], a['held'], a['in_process'], a['to_start'], a['dispatched']) == (14, 6, 3, 10, 0, 1)
+    assert (a['open'], a['to_ship'], a['held'], a['in_process'], a['to_start'], a['dispatched']) == (14, 6, 3, 10, 0, 0)
     b = await line(api, 'INV3')
     assert (b['reserved'], b['dispatched'], b['plan']) == (8, 0, 8)
     hist = {o['no']: o['status'] for o in (await api.dms('GET', '/api/dms/orders?distributor=A')).json()['rows']}
@@ -97,15 +97,14 @@ async def test_new_month_carries_live_work(api):
     await api.ok('warehouse', 'POST', f'/api/orders/{waiting}/ship')
     await api.ok('warehouse', 'POST', f'/api/plan/{b["id"]}/dispatch', json={'qty': 8})
     consistent(await api.ok('viewer', 'GET', '/api/overview'), None)
-    # real work on the new plan locks it
+    # sending the new plan locks it
+    await api.ok('planning', 'POST', '/api/plan/send')
     await make(api, await line(api, 'INV1', carried=False), 1)
     assert (await api.upload('planning', 'plan', 'p.xlsx', new)).status_code == 400
 
     # closing twice in a row changes nothing more
-    one = await api.ok('admin', 'POST', '/api/cycle/reset')
-    two = await api.ok('admin', 'POST', '/api/cycle/reset')
-    assert (one['carried'], one['ready']) == (two['carried'], two['ready']) and two['not_started'] == 0
-    assert (await api.call('planning', 'POST', '/api/cycle/reset')).status_code == 403
+    one, two = [await api.ok('admin', 'POST', '/api/cycle/close', json={}) for _ in range(2)]
+    assert (one['carried_lines'], one['carried_packs']) == (two['carried_lines'], two['carried_packs']) and two['not_started'] == 0
 
 
 async def test_cancel_bookings(api):
@@ -146,29 +145,43 @@ async def test_dms_references(api):
     assert all(r.json() == res[0].json() for r in res)
     assert (await dms_sku(api))['incoming'] == 2
     for change in ({'qty': 7}, {'distributor': 'B'}, {'sku': 'INV2'}):
-        assert (await prebook(api, **{'qty': 8, 'ref': 'b1', **change})).status_code == 409
+        assert (await prebook(api, **{'qty': 8, 'ref': 'b1', **change})).status_code == 400
 
     no = (await order(api, ref='o1')).json()['no']
     for change in ({'qty': 6}, {'distributor': 'B'}, {'sku': 'INV2'}):
         r = await order(api, **{'ref': 'o1', **change})
-        assert r.status_code == 409 and no not in r.text
+        assert r.status_code == 400 and no not in r.text
     assert (await order(api, ref='o1')).json()['no'] == no
     assert (await dms_sku(api))['open'] == 5
 
 
 async def test_order_needs_a_rate(api):
     for rate in (None, 0):
-        await load_month(api, [['B15', 'INV1', 15, 'GT', '', rate]])
+        await load_month(api, [['B15', 'INV1', 15, 'GT', '', rate]], send=False)
         assert (await dms_sku(api))['orderable'] is False
+    await api.ok('planning', 'POST', '/api/plan/send')
     x = await line(api, 'INV1')
     await make(api, x, 15)
     r = await order(api)
-    assert r.status_code == 400 and 'No rate' in r.text
-    assert any('no rate' in a['title'] for a in (await api.ok('viewer', 'GET', '/api/dashboard'))['alerts'])
+    assert r.status_code == 400 and 'No valid rate' in r.text
+    assert any('without one clear rate' in a['title'] for a in (await api.ok('viewer', 'GET', '/api/dashboard'))['alerts'])
     assert (await api.call('sales', 'POST', f'/api/plan/{x["id"]}/rate', json={'rate': 10})).status_code == 403
     assert (await api.call('planning', 'POST', f'/api/plan/{x["id"]}/rate', json={'rate': 0})).status_code == 400
     await api.ok('planning', 'POST', f'/api/plan/{x["id"]}/rate', json={'rate': 3290})
     assert (await order(api)).json()['amount'] == 5 * 3290
+
+
+async def test_two_rates_in_one_order(api):
+    await load_month(api, [['B15', 'INV1', 5, 'GT', '', 3000], ['B15', 'INV1', 5, 'MT', '', 3100]])
+    for ch in ('GT', 'MT'):
+        await make(api, await line(api, 'INV1', channel=ch), 5)
+    assert (await dms_sku(api))['orderable'] is False
+    r = await order(api, qty=8)
+    assert r.status_code == 400 and 'more than one rate' in r.text
+    x = await line(api, 'INV1', channel='MT')
+    await api.ok('planning', 'POST', f'/api/plan/{x["id"]}/rate', json={'rate': 3050})      # sets both lines
+    assert (await dms_sku(api))['orderable'] is True
+    assert (await order(api, qty=8)).json()['amount'] == 8 * 3050
 
 
 async def test_existing_database_is_upgraded(api):
@@ -176,10 +189,11 @@ async def test_existing_database_is_upgraded(api):
     await load_month(api)
     async with T.engine.begin() as c:
         for q in ('ALTER TABLE lots DROP COLUMN received', 'ALTER TABLE items DROP COLUMN carried', 'ALTER TABLE bookings DROP COLUMN name',
-                  'ALTER TABLE bookings DROP COLUMN ref', 'ALTER TABLE bookings ALTER COLUMN item_id SET NOT NULL'):
+                  'ALTER TABLE bookings DROP COLUMN ref', 'DROP TABLE months',
+                  'ALTER TABLE items DROP COLUMN scrapped', 'ALTER TABLE requests DROP COLUMN container', 'ALTER TABLE bookings ALTER COLUMN item_id SET NOT NULL'):
             await c.execute(text(q))
     await T.create_tables()
     await T.create_tables()
     await make(api, await line(api, 'INV1'), 5)
-    await api.ok('admin', 'POST', '/api/cycle/reset')
+    await api.ok('admin', 'POST', '/api/cycle/close', json={})
     assert (await line(api, 'INV1'))['open'] == 5

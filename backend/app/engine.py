@@ -21,10 +21,13 @@ def rnd(n):
     return round(n + 0.0, 6)
 
 
-def dms_rate(lines):
-    """The one rate the DMS charges for a SKU: this month's plan first, then carried stock.
-    None when nobody has set one (a zero rate counts as not set)."""
-    return next((x['rate'] for x in sorted(lines, key=lambda x: (x['carried'], x['priority'])) if x['rate']), None)
+def dms_rates(lines):
+    """{line id: rate the DMS charges} for one SKU's open-pool lines, None where no valid rate is set.
+    This month's rate also applies to stock carried over from earlier months."""
+    def valid(r):
+        return r if r is not None and math.isfinite(r) and r > 0 else None
+    now = next((valid(x['rate']) for x in lines if not x['carried'] and valid(x['rate'])), None)
+    return {x['id']: now if now and x['carried'] else valid(x['rate']) for x in lines}
 
 
 def explode(bom_rows):
@@ -238,22 +241,6 @@ class Snapshot:
         out.sort(key=lambda r: (rank[r['status']], -r['short'], r['plant'], r['name']))
         return out
 
-    def carry(self, i):
-        """What a line takes into the next month, or None when nothing is left on it. Packs already
-        shipped and packs never started stay behind."""
-        x, work = self.items[i], self.work(i)
-        if x['po']:
-            released = x['reserved']
-        else:
-            # packs already sent on a booking that is still open stay counted, so the booking adds up
-            active = [b for b in self.bookings if b['item_id'] == i and b['state'] == 'Active']
-            released = x['open'] + self.to_ship(i) + sum(b['allocated'] + b['sent'] for b in active)
-        total = released + work
-        if not total:
-            return None
-        return {'plan': total, 'draft': total, 'released': released, 'dispatched': 0,
-                'ordered': total if x['po'] else 0, 'carried': True}
-
     def dms_skus(self):
         """What distributors see: open stock and free incoming per FG, open-pool lines only."""
         m, lines = {}, {}
@@ -270,6 +257,9 @@ class Snapshot:
                 if l['item_id'] == i and (not s['next_ready'] or l['eta'] < s['next_ready']):
                     s['next_ready'] = l['eta']
         for k, s in m.items():
-            s['rate'] = dms_rate(lines[k])
-            s['orderable'] = s['rate'] is not None
+            rates = dms_rates(lines[k])
+            s['rate'] = next((r for r in rates.values() if r), None)
+            # what can be ordered now, or later when nothing is open yet, must have one clear rate
+            sells = [x['id'] for x in lines[k] if x['open']] or list(rates)
+            s['orderable'] = len({rates[i] for i in sells}) == 1 and rates[sells[0]] is not None
         return list(m.values())

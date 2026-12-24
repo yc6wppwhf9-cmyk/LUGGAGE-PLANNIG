@@ -1,8 +1,9 @@
 """One month end to end, checking every page agrees after each step."""
+from math import isfinite
 from .conftest import bom_file, plan_file, stock_file
 
 
-async def load_month(api, plan_rows=None, b15=None, cosmus=None):
+async def load_month(api, plan_rows=None, b15=None, cosmus=None, send=True):
     r = await api.upload('planning', 'bom', 'europa.xlsx', bom_file())
     assert r.status_code == 200, r.text
     b15 = b15 or [['PP', 'PP M312', 'KG', 1000], ['ZIP8', 'ZIP 8 ANT- THFT', 'MTR', 500], ['WHL', 'WHL Atlas', 'PCS', 400]]
@@ -14,6 +15,8 @@ async def load_month(api, plan_rows=None, b15=None, cosmus=None):
                               ['B15', 'INV1', 15, 'GT', 'STOCK', 3000]]
     r = await api.upload('planning', 'plan', 'plan.xlsx', plan_file(plan_rows))
     assert r.status_code == 200, r.text
+    if send:
+        await api.ok('planning', 'POST', '/api/plan/send')
     return r.json()
 
 
@@ -82,11 +85,29 @@ async def test_full_month(api):
     await api.ok('production', 'POST', '/api/lots/B-2/barcode', json={'qty': 15})
     stock = (await api.dms('GET', '/api/dms/stock')).json()
     assert next(s for s in stock['skus'] if s['sku'] == 'INV1')['open'] == 15
+    from sqlalchemy import update
+    from app import db as T
+    for bad_rate in (None, 0, -1, float('inf'), float('nan')):
+        async with T.engine.begin() as c:
+            await c.execute(update(T.items).where(T.items.c.id == int(gt['id'])).values(rate=bad_rate))
+        bad = await api.dms('POST', '/api/dms/orders', json={'sku': 'INV1', 'qty': 10, 'distributor': 'Shree Travels'})
+        assert bad.status_code == 400
+        stock = (await api.dms('GET', '/api/dms/stock')).json()
+        assert next(s for s in stock['skus'] if s['sku'] == 'INV1')['open'] == 15
+        if bad_rate is not None and not isfinite(bad_rate):
+            assert next(s for s in stock['skus'] if s['sku'] == 'INV1')['rate'] is None
+    async with T.engine.begin() as c:
+        await c.execute(update(T.items).where(T.items.c.id == int(gt['id'])).values(rate=3000))
     r = await api.dms('POST', '/api/dms/orders', json={'sku': 'INV1', 'qty': 10, 'distributor': 'Shree Travels', 'ref': 'dms-1'})
     assert r.status_code == 200, r.text
     no = r.json()['no']
     again = await api.dms('POST', '/api/dms/orders', json={'sku': 'INV1', 'qty': 10, 'distributor': 'Shree Travels', 'ref': 'dms-1'})
     assert again.json()['no'] == no                                  # retry is safe: no second order
+    for changes in ({'sku': 'OTHER'}, {'qty': 9}, {'distributor': 'Other'}):
+        payload = {'sku': 'INV1', 'qty': 10, 'distributor': 'Shree Travels', 'ref': 'dms-1'}
+        payload.update(changes)
+        conflict = await api.dms('POST', '/api/dms/orders', json=payload)
+        assert conflict.status_code == 400
     r = await api.dms('POST', '/api/dms/orders', json={'sku': 'INV1', 'qty': 10, 'distributor': 'X'})
     assert r.status_code == 400                                       # only 5 left
     assert (await api.dms('POST', f'/api/dms/orders/{no}/cancel')).status_code == 200
@@ -149,7 +170,6 @@ async def test_cannot_start_more_than_material(api):
 
 async def test_stock_count_during_month(api):
     await load_month(api)
-    await api.ok('planning', 'POST', '/api/plan/send')
     r = await api.upload('warehouse', 'stock-Cosmus', 'count.xlsx', stock_file([['WHL', 'WHL Atlas', 'PCS', 200], ['FOAM', 'Foam', 'PCS', 5]]))
     assert r.status_code == 200 and 'skipped: FOAM' in r.json()['message']
     r = await api.upload('warehouse', 'stock-Cosmus', 'count.xlsx', stock_file([['WHL', 'WHL Atlas', 'KG', 200]]))

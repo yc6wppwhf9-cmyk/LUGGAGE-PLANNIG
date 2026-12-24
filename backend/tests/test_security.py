@@ -45,6 +45,10 @@ async def test_one_plant_people_change_only_their_plant(api):
     assert r.status_code == 403 and 'You work at Cosmus' in r.text                # packs are barcoded at B15
     await set_plant('production', 'B15')
     await refused('production', f'/api/lots/{lot}/move')
+    from .test_packing import packing_file
+    f = packing_file([['PP', 'PP M312', 'KG', 1, 'C1']])
+    assert (await api.upload('warehouse', 'packing-Cosmus', 'p.xlsx', f)).status_code == 403
+    assert (await api.upload('warehouse', 'packing-B15', 'p.xlsx', f)).status_code == 200
     await make(api, await line(api, 'INV1', plant='B15'), 6)
     bk = (await prebook(api, qty=1)).json()['bookings'][0]
     await api.ok('warehouse', 'POST', f'/api/lots/{lot}/return', json={'qty': 6})

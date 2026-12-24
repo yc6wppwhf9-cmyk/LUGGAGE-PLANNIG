@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api } from '../api'
+import { api, download } from '../api'
 import { useAuth } from '../auth'
 import { ROLE_LABEL } from '../nav'
 import { Chips, Empty, Fg, Head, Kpis, Loading, Panel, Pill, Search, ago, contains, day, fmt, money, pct, useData, useUi, when } from '../ui'
@@ -180,6 +180,7 @@ export function Dms() {
 
 export function Settings() {
   const state = useData('/dms-link')
+  const months = useData('/months')
   const { can } = useAuth()
   const { run, ask } = useUi()
   const admin = can('admin')
@@ -204,14 +205,29 @@ export function Settings() {
           </Panel>
           {admin && (
             <Panel title="New month">
-              <div className="set"><div className="line"><div><b>Open a new month</b><p>Closes this month and unlocks the BOM and plan. Finished stock, running batches, open bookings, unshipped orders, material stock and requests are carried over. Packs that were never started are not: put them in the new plan.</p></div>
+              <div className="set"><div className="line"><div><b>Close the month</b><p>Saves this month to Past months (downloadable as Excel), then starts a new month. Nothing in progress is lost: plant stock, material in transit, batches in production, unsold and reserved packs, holds, bookings and undispatched DMS orders carry over. The BOM stays loaded. Packs that were never started are not carried: put them in the new plan. Load and send the new plan afterwards.</p></div>
                 <button style={{ background: 'var(--bad)', color: '#fff' }} onClick={async () => {
-                  const v = await ask({ title: 'Open a new month?', text: 'This removes the current BOM and plan and cannot be undone. Type CLOSE to confirm.', fields: [{ name: 'word', label: 'Confirm', required: true }], ok: 'Open new month', danger: true,
+                  const v = await ask({ title: 'Close the month?', text: 'Planning will load and send a new plan for the next month. Type CLOSE to confirm.',
+                    fields: [{ name: 'label', label: 'Name for this month', value: new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }), required: true },
+                      { name: 'word', label: 'Confirm', required: true }], ok: 'Close month', danger: true,
                     check: (x) => (x.word.trim().toUpperCase() === 'CLOSE' ? null : 'Type CLOSE to confirm.') })
-                  if (v) run(() => api.post('/cycle/reset'))
-                }}>Open new month</button></div></div>
+                  if (v) run(() => api.post('/cycle/close', { label: v.label }))
+                }}>Close month</button></div></div>
             </Panel>
           )}
+          <Panel title="Past months">
+            {months.data?.rows.length ? (
+              <div className="scroll"><table>
+                <thead><tr><th>Month</th><th>Closed</th><th className="n">Planned</th><th className="n">Produced</th><th className="n">Dispatched</th><th className="n">Scrapped</th><th /></tr></thead>
+                <tbody>{months.data.rows.map((m) => (
+                  <tr key={m.id}><td>{m.label}</td><td>{when(m.closed_at)}<small>{m.closed_by}</small></td>
+                    <td className="n">{fmt(m.summary.planned)}</td><td className="n">{fmt(m.summary.produced)}</td>
+                    <td className="n">{fmt(m.summary.dispatched)}</td><td className="n">{fmt(m.summary.scrapped)}</td>
+                    <td><div className="row-acts"><button className="ghost" onClick={() => run(() => download(`/months/${m.id}/export`, `luggage-${m.label}.xlsx`))}>Download</button></div></td></tr>
+                ))}</tbody>
+              </table></div>
+            ) : <Empty>No month closed yet.</Empty>}
+          </Panel>
         </>
       )
     }}</Loading>

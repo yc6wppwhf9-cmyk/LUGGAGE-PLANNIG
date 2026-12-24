@@ -36,13 +36,26 @@ def _id(v):
 
 def item_row(s, i):
     x = s.items[i]
-    return {'id': _id(i), 'priority': x['priority'], 'plant': x['plant'], 'sku': x['sku'], 'name': x['name'],
+    # carried lines sort first internally; show them as carried, not as a negative priority
+    return {'id': _id(i), 'priority': '↩' if x['carried'] else x['priority'], 'plant': x['plant'], 'sku': x['sku'], 'name': x['name'],
             'channel': x['channel'], 'po': x['po'], 'rate': x['rate'], 'plan': x['plan'], 'draft': x['draft'],
             'ordered': x['ordered'], 'produced': x['released'], 'in_process': s.work(i),
             'packed': s.work(i, lambda st: st == 3), 'returning': s.returning(i), 'to_start': max(0, s.left(i)), 'can_make': s.can(i),
             'limited_by': s.limited_by(i), 'open': x['open'], 'reserved': x['reserved'], 'held': s.held(i),
             'free_incoming': max(0, s.free(i)), 'to_ship': s.to_ship(i), 'dispatched': s.shipped(i),
-            'started': x['plan'] - s.left(i), 'carried': x['carried']}
+            'started': x['plan'] - s.left(i), 'scrapped': x['scrapped'], 'carried': x['carried']}
+
+
+async def months():
+    async with read() as c:
+        return {'rows': await fetch(c, select(T.months.c.id, T.months.c.label, T.months.c.closed_at, T.months.c.closed_by,
+                                              T.months.c.summary).order_by(T.months.c.id.desc()))}
+
+
+async def month(mid):
+    async with read() as c:
+        r = await fetch(c, select(T.months).where(T.months.c.id == mid))
+        return r[0] if r else None
 
 
 async def overview():
@@ -54,16 +67,17 @@ async def overview():
         f = fg[r['id']]
         r['material'] = {'to_start': f['to_start'], 'can_start': f['can_start'], 'blocked': f['blocked'],
                          'short': f['short'][:20], 'short_count': len(f['short'])}
-    plan = sum(r['plan'] for r in rows)
+    plan = sum(r['plan'] for r in rows if not r['carried'])
     shipped = sum(r['dispatched'] for r in rows)
     to_start = sum(r['material']['to_start'] for r in rows)
     can_start = sum(r['material']['can_start'] for r in rows)
     inputs = cyc.get('inputs', {})
     return {
         'started': cyc.get('started', False), 'inputs': inputs, 'plan_sent_at': cyc.get('plan_sent_at'),
+        'carried_from': cyc.get('carried_from'),
         'coverage_at_import': cyc.get('coverage_at_import'),
-        'live': {'planned': plan, 'produced': sum(r['produced'] for r in rows), 'in_process': sum(r['in_process'] for r in rows),
-                 'dispatched': shipped, 'balance': max(0, plan - shipped), 'complete_pct': round(shipped / plan * 100) if plan else 0,
+        'live': {'planned': plan, 'produced': sum(r['produced'] for r in rows if not r['carried']), 'in_process': sum(r['in_process'] for r in rows),
+                 'dispatched': shipped, 'balance': max(0, plan - shipped), 'complete_pct': min(100, round(shipped / plan * 100)) if plan else 0,
                  'to_start': to_start, 'can_start': can_start, 'blocked': max(0, to_start - can_start), 'lines': len(rows)},
         'items': rows,
     }
@@ -108,7 +122,7 @@ async def lots():
             continue
         out.append({'no': l['no'], 'item_id': _id(l['item_id']), 'sku': x['sku'], 'name': x['name'], 'plant': l['plant'],
                     'qty': l['qty'], 'stage': l['stage'], 'stage_name': STAGES[l['stage']], 'eta': l['eta'],
-                    'to_return': to_return(l), 'ready': l['qty'] - to_return(l) if l['stage'] == 3 else 0,
+                    'received': l['received'], 'to_return': to_return(l), 'ready': l['qty'] - to_return(l) if l['stage'] == 3 else 0,
                     'goes_to': x['po'] or 'DMS open pool', 'owner': (x['channel'] + ' · ' + x['po']) if x['po'] else 'Open pool'})
     return {'stages': STAGES, 'rows': out}
 
@@ -168,7 +182,8 @@ async def dashboard():
     plants = []
     for p in ('B15', 'Cosmus'):
         r = [x for x in rows if x['plant'] == p]
-        plants.append({'plant': p, 'plan': sum(x['plan'] for x in r), 'produced': sum(x['produced'] for x in r),
+        mine = [x for x in r if not x['carried']]
+        plants.append({'plant': p, 'plan': sum(x['plan'] for x in mine), 'produced': sum(x['produced'] for x in mine),
                        'packed': sum(x['packed'] for x in r), 'in_production': sum(x['in_process'] - x['packed'] for x in r),
                        'dispatched': sum(x['dispatched'] for x in r)})
     alerts = []
@@ -205,14 +220,15 @@ async def dashboard():
         alerts.append({'level': 'bad', 'title': 'DMS sync is paused', 'detail': 'Distributors cannot order or book luggage', 'go': '/admin/settings'})
     norate = [k['sku'] for k in s.dms_skus() if not k['orderable'] and k['open'] and k['sku'] not in st['hidden_skus']]
     if norate:
-        alerts.append({'level': 'bad', 'title': f'{len(norate)} SKU{"s" if len(norate) > 1 else ""} in stock with no rate',
-                       'detail': 'Distributors cannot order until Planning sets a rate: ' + ', '.join(norate[:5]), 'go': '/planning/plan'})
-    plan = sum(x['plan'] for x in rows)
+        alerts.append({'level': 'bad', 'title': f'{len(norate)} SKU{"s" if len(norate) > 1 else ""} in stock without one clear rate',
+                       'detail': 'Distributors cannot order until Planning sets one rate: ' + ', '.join(norate[:5]), 'go': '/planning/plan'})
+    # this month's plan and production leave out stock carried over from last month
+    plan = sum(x['plan'] for x in rows if not x['carried'])
     shipped = sum(x['dispatched'] for x in rows)
     async with read() as c:
         activity = await fetch(c, select(T.activity).order_by(T.activity.c.id.desc()).limit(8))
-    return {'kpis': {'plan': plan, 'produced': sum(x['produced'] for x in rows), 'dispatched': shipped,
-                     'complete_pct': round(shipped / plan * 100) if plan else 0,
+    return {'kpis': {'plan': plan, 'produced': sum(x['produced'] for x in rows if not x['carried']), 'dispatched': shipped,
+                     'complete_pct': min(100, round(shipped / plan * 100)) if plan else 0,
                      'open_value': sum(x['open'] * (x['rate'] or 0) for x in rows),
                      'dms_orders': sum(o['qty'] for o in s.orders if o['status'] != 'Cancelled'), 'alerts': len(alerts)},
             'plants': plants, 'alerts': alerts,

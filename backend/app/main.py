@@ -19,7 +19,7 @@ from sqlalchemy import func, insert, select, update
 
 from . import config, db as T, service as S, views as V
 from .auth import clear_attempts, current_user, dms_key, hash_pw, need, public, sign_in, token_for
-from .errors import Conflict, Forbidden, NotFound, UserError
+from .errors import Forbidden, NotFound, UserError
 from .parsing import FORMATS, parse_upload
 
 log = logging.getLogger('luggage')
@@ -52,11 +52,6 @@ async def _user_error(request: Request, exc: UserError):
 @app.exception_handler(NotFound)
 async def _not_found(request: Request, exc: NotFound):
     return JSONResponse(status_code=404, content={'detail': str(exc)})
-
-
-@app.exception_handler(Conflict)
-async def _conflict(request: Request, exc: Conflict):
-    return JSONResponse(status_code=409, content={'detail': str(exc)})
 
 
 @app.exception_handler(Forbidden)
@@ -157,11 +152,12 @@ async def edit_user(uid: int, body: UserIn, user=Depends(need('admin'))):
 # ------------------------------------------------------------------ uploads
 
 KINDS = {'bom': ('bom', 'upload_plan'), 'plan': ('plan', 'upload_plan'),
-         'stock-B15': ('stock', 'upload_stock'), 'stock-Cosmus': ('stock', 'upload_stock')}
+         'stock-B15': ('stock', 'upload_stock'), 'stock-Cosmus': ('stock', 'upload_stock'),
+         'packing-B15': ('packing', 'move_material'), 'packing-Cosmus': ('packing', 'move_material')}
 
 
 @app.post('/api/uploads/{kind}')
-async def upload(kind: str, file: UploadFile = File(...), user=Depends(current_user)):
+async def upload(kind: str, file: UploadFile = File(...), ref: str = '', user=Depends(current_user)):
     if kind not in KINDS:
         raise NotFound('Unknown upload.')
     fmt, action = KINDS[kind]
@@ -176,6 +172,8 @@ async def upload(kind: str, file: UploadFile = File(...), user=Depends(current_u
         return ok(await S.upload_bom(rows, summary, file.filename, user))
     if kind == 'plan':
         return ok(await S.upload_plan(rows, summary, file.filename, user))
+    if fmt == 'packing':
+        return ok(await S.upload_packing(kind.split('-')[1], rows, file.filename, ref.strip(), user))
     return ok(await S.upload_stock(kind.split('-')[1], rows, summary, file.filename, user))
 
 
@@ -190,7 +188,8 @@ async def template(kind: str):
     ws.append(f['headers'] + f['optional'])
     sample = {'bom': ['INV26711', 'Traworld Europa 001 20"', 'INV26681', 'Shell', 'Shell Europa 20"', 1],
               'plan': ['B15', 'INV26711', 120, 'GT', 'STOCK', 3290],
-              'stock': ['INV26681', 'Shell Europa 20"', 'PCS', 250]}[kind]
+              'stock': ['INV26681', 'Shell Europa 20"', 'PCS', 250],
+              'packing': ['INV26681', 'Shell Europa 20"', 'PCS', 70, 'MSKU1234567']}[kind]
     ws.append(sample)
     buf = io.BytesIO()
     wb.save(buf)
@@ -315,9 +314,55 @@ async def send_plan(user=Depends(need('send_plan'))):
     return ok(await S.send_plan(user))
 
 
-@app.post('/api/cycle/reset')
-async def reset(user=Depends(need('admin'))):
-    return ok(await S.reset_cycle(user))
+class CloseIn(BaseModel):
+    label: Optional[str] = Field(default=None, max_length=40)
+
+
+@app.post('/api/cycle/close')
+async def close_month(body: CloseIn, user=Depends(need('admin'))):
+    return ok(await S.close_month(body.label, user))
+
+
+@app.get('/api/months')
+async def months(user=Depends(current_user)):
+    return ok(await V.months())
+
+
+@app.get('/api/months/{mid}/export')
+async def month_export(mid: int, user=Depends(current_user)):
+    m = await V.month(mid)
+    if not m:
+        raise NotFound('Month not found.')
+    d = m['data']
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    def sheet(title, cols, recs):
+        ws = wb.create_sheet(title)
+        ws.append([h for h, _ in cols])
+        for r in recs:
+            ws.append([r.get(k) if not isinstance(r.get(k), (dict, list)) else str(r.get(k)) for _, k in cols])
+
+    sheet('Plan lines', [('#', 'priority'), ('Plant', 'plant'), ('FG INV', 'sku'), ('Name', 'name'), ('Channel', 'channel'),
+                         ('PO', 'po'), ('Rate', 'rate'), ('Carried in', 'carried_in'), ('Plan', 'plan'), ('Produced', 'produced'),
+                         ('In process', 'in_process'), ('Scrapped', 'scrapped'), ('Open', 'open'), ('Reserved', 'reserved'),
+                         ('Held', 'held'), ('To ship', 'to_ship'), ('Dispatched', 'dispatched')], d['lines'])
+    sheet('DMS orders', [('Order', 'no'), ('Distributor', 'distributor'), ('FG INV', 'sku'), ('Packs', 'qty'), ('Rate', 'rate'),
+                         ('Amount', 'amount'), ('Status', 'status'), ('Placed', 'placed_at'), ('Dispatched', 'dispatched_at')], d['orders'])
+    sheet('Holds & bookings', [('No', 'no'), ('FG INV', 'sku'), ('Customer', 'customer'), ('Packs', 'qty'), ('Source', 'source'),
+                               ('Type', 'type'), ('Allocated', 'allocated'), ('Sent', 'sent'), ('State', 'state'),
+                               ('Created', 'created_at')], d['bookings'])
+    sheet('Batches open', [('Batch', 'no'), ('Plant', 'plant'), ('Packs', 'qty'), ('Stage', 'stage'), ('Target', 'eta')], d['lots'])
+    sheet('Material requests', [('No', 'no'), ('Plant', 'plant'), ('Component', 'name'), ('Unit', 'unit'), ('Qty', 'qty'),
+                                ('Status', 'status'), ('Container', 'container'), ('Received', 'received'), ('Raised by', 'raised_by')], d['requests'])
+    sheet('Closing stock', [('Plant', 'plant'), ('Code', 'code'), ('Component', 'name'), ('Unit', 'unit'),
+                            ('On hand', 'on_hand'), ('In transit', 'in_transit')], d['materials'])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    name = ''.join(ch for ch in m['label'] if ch.isalnum() or ch in '-_') or 'month'
+    return StreamingResponse(buf, media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                             headers={'Content-Disposition': f'attachment; filename="luggage-{name}.xlsx"'})
 
 
 @app.post('/api/requests')
@@ -338,6 +383,28 @@ async def ship_request(no: str, user=Depends(need('move_material'))):
 @app.post('/api/requests/{no}/receive')
 async def receive_request(no: str, body: Qty, user=Depends(need('move_material'))):
     return ok(await S.receive_request(no, body.qty, user))
+
+
+class SupplierName(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    unit: str = Field(default='', max_length=40)
+    key: str = Field(default='', max_length=200)   # empty: not a component, skip it on every invoice
+    factor: float = 1                               # our units in one supplier unit
+    delete: bool = False
+
+
+class SupplierNames(BaseModel):
+    items: list[SupplierName] = Field(min_length=1, max_length=2000)
+
+
+@app.get('/api/supplier-names')
+async def supplier_names(user=Depends(current_user)):
+    return ok(await S.supplier_names())
+
+
+@app.post('/api/supplier-names')
+async def save_supplier_names(body: SupplierNames, user=Depends(need('move_material'))):
+    return ok(await S.save_supplier_names([i.model_dump() for i in body.items], user))
 
 
 @app.post('/api/materials/receipt')
@@ -363,6 +430,26 @@ async def return_lot(no: str, body: Qty, user=Depends(need('move_material'))):
 @app.post('/api/lots/{no}/barcode')
 async def barcode(no: str, body: Qty, user=Depends(need('produce'))):
     return ok(await S.barcode_lot(no, body.qty, user))
+
+
+@app.post('/api/lots/{no}/back')
+async def move_back(no: str, user=Depends(need('produce'))):
+    return ok(await S.move_lot_back(no, user))
+
+
+class CancelLot(BaseModel):
+    qty: int
+    scrap: bool = False
+
+
+@app.post('/api/lots/{no}/cancel')
+async def cancel_lot(no: str, body: CancelLot, user=Depends(need('produce'))):
+    return ok(await S.cancel_lot(no, body.qty, body.scrap, user))
+
+
+@app.post('/api/plan/{item_id}/unbarcode')
+async def unbarcode(item_id: int, body: Qty, user=Depends(need('produce'))):
+    return ok(await S.unbarcode(item_id, body.qty, user))
 
 
 @app.post('/api/bookings')

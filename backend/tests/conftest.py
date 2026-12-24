@@ -1,9 +1,11 @@
-"""Tests run against a real Postgres. Set TEST_DATABASE_URL (default: a local server on 5433).
-Each test gets empty tables."""
+"""API tests require TEST_DATABASE_URL pointing to a dedicated PostgreSQL test database.
+Each API test drops and recreates all application tables there."""
 import io
 import os
 
-os.environ.setdefault('DATABASE_URL', os.environ.get('TEST_DATABASE_URL', 'postgresql://postgres@localhost:5433/luggage_test'))
+APP_DATABASE_URL = os.environ.get('DATABASE_URL')
+TEST_DATABASE_URL = os.environ.get('TEST_DATABASE_URL')
+os.environ['DATABASE_URL'] = TEST_DATABASE_URL or 'postgresql://postgres@localhost:5433/luggage_test'
 os.environ['DMS_KEY'] = 'test-dms-key'
 os.environ['SECRET_KEY'] = 'test-secret-long-enough-for-hs256-keys'
 
@@ -21,7 +23,16 @@ ROLES = ['admin', 'planning', 'warehouse', 'production', 'sales', 'viewer']
 
 @pytest_asyncio.fixture
 async def api():
-    T.connect(os.environ['DATABASE_URL'])
+    if not TEST_DATABASE_URL:
+        raise RuntimeError('Set TEST_DATABASE_URL to a dedicated test database; API tests drop its tables.')
+    from sqlalchemy.engine import make_url
+    test_url = make_url(TEST_DATABASE_URL)
+    test_db = test_url.database or ''
+    if test_url.get_backend_name() != 'postgresql' or not (test_db.startswith('test_') or test_db.endswith('_test')):
+        raise RuntimeError('TEST_DATABASE_URL must select a dedicated PostgreSQL test database.')
+    if APP_DATABASE_URL and make_url(APP_DATABASE_URL).database == test_db:
+        raise RuntimeError('TEST_DATABASE_URL must not use the application database name.')
+    T.connect(TEST_DATABASE_URL)
     async with T.engine.begin() as c:
         await c.run_sync(T.md.drop_all)
         await c.run_sync(T.md.create_all)

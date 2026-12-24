@@ -37,7 +37,7 @@ async def test_packs_come_back_before_they_sell(api):
     assert (kpis['packed'], kpis['returning']) == (1 + 5, 4)
 
     # a new month keeps track of what is still at Cosmus
-    await api.ok('admin', 'POST', '/api/cycle/reset')
+    await api.ok('admin', 'POST', '/api/cycle/close', json={})
     assert (await line(api, 'INV1'))['returning'] == 4
     assert (await post('warehouse', 'return', 4))[0] == 200
     assert (await post('warehouse', 'return', 1))[0] == 400
@@ -57,3 +57,29 @@ async def test_only_packed_batches_come_back(api):
     x = await line(api, 'INV1')
     no = (await api.ok('production', 'POST', f'/api/plan/{x["id"]}/start', json={'qty': 5, 'eta': '2026-12-30'}))['no']
     assert (await api.call('warehouse', 'POST', f'/api/lots/{no}/return', json={'qty': 5})).status_code == 400
+
+
+async def test_corrections_on_a_cosmus_batch(api):
+    await load_month(api, [['Cosmus', 'INV1', 10, 'GT', '', 3000]])
+    x = await line(api, 'INV1')
+    lot = await make(api, x, 10, 0)
+
+    async def look():
+        l = next(l for l in (await api.ok('viewer', 'GET', '/api/lots'))['rows'] if l['no'] == lot)
+        return l['qty'], l['ready'], l['to_return']
+
+    await api.ok('warehouse', 'POST', f'/api/lots/{lot}/return', json={'qty': 7})
+    r = await api.call('production', 'POST', f'/api/lots/{lot}/back')
+    assert r.status_code == 400 and 'already back at B15' in r.text
+    # two packs never came back: written off from what is still there
+    await api.ok('production', 'POST', f'/api/lots/{lot}/cancel', json={'qty': 2, 'scrap': True})
+    assert await look() == (8, 7, 1)
+    # one more lost, one of the received packs damaged
+    await api.ok('production', 'POST', f'/api/lots/{lot}/cancel', json={'qty': 2, 'scrap': True})
+    assert await look() == (6, 6, 0)
+    await api.ok('production', 'POST', f'/api/lots/{lot}/barcode', json={'qty': 6})
+    # packs taken back from a barcode are already at B15
+    lot = (await api.ok('production', 'POST', f'/api/plan/{x["id"]}/unbarcode', json={'qty': 2}))['no']
+    assert await look() == (2, 2, 0)
+    await api.ok('production', 'POST', f'/api/lots/{lot}/barcode', json={'qty': 2})
+    consistent(await api.ok('viewer', 'GET', '/api/overview'), None)

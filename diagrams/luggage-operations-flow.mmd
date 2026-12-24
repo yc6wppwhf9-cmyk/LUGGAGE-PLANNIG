@@ -1,0 +1,46 @@
+%%{init: {'theme':'base','themeVariables':{'background':'#0b0f19','primaryColor':'#1e2a4a','primaryTextColor':'#e8edf7','primaryBorderColor':'#3d5a99','lineColor':'#8fa6d6','fontSize':'16px','edgeLabelBackground':'#0b0f19','tertiaryColor':'#0b0f19','clusterBkg':'#111829','clusterBorder':'#2c3d66','titleColor':'#9fb4e0'}}}%%
+graph TD
+  subgraph R1 ["1 · Setup and material"]
+    direction LR
+    A[Admin Creates Team] --> B[Employee Login] --> C[Planning<br/>also receives last month's carry-over] --> D[Upload BOM +<br/>Monthly Plan, draft]
+    D --> MRC[Material Requirement<br/>Calculation]
+    W1[Warehouse Uploads<br/>Opening Stock] --> MRC
+    MRC --> Q1{Material<br/>short?}
+    Q1 -- Yes --> MR[Material Request<br/>Planning]
+    MR --> WSR[Warehouse Ships and<br/>Receives Material]
+    WSR -- received --> MRC
+  end
+
+  subgraph R2 ["2 · Production"]
+    direction LR
+    SEND[Planning Sends Plan<br/>to Production] --> PB[Production Batch<br/>starts what material allows<br/>uses material stock]
+    PB --> SM[Shell Moulding] --> AS[Assembly] --> PK[Packing] --> PD[Packed] --> BC[Barcode] --> Q2{Line type?}
+  end
+
+  subgraph R3 ["3 · Sales and dispatch"]
+    direction LR
+    RPO[Customer PO:<br/>Reserved for customer] --> WD
+    FILL[Open pool: fill DMS<br/>pre-bookings first] --> FG[Finished Goods<br/>on Sale]
+    FILL --> DPB[DMS Pre-booking<br/>sold from incoming stock]
+    FG --> DSA[DMS Stock<br/>Availability] --> DO[Distributor Order] --> WD
+    FG --> SH[Sales Hold<br/>expires back to sale] --> CB[Confirm to Booking]
+    SB[Sales Booking<br/>from incoming stock] --> CB
+    CB --> WD[Warehouse Dispatch]
+    DPB --> WD
+    WD --> DSP[Dispatched<br/>marked shipped] --> CM[Admin Closes Month<br/>archive, carry unfinished<br/>work + stock to Planning]
+  end
+
+  NOTE[Corrections anytime: move batch back · cancel packs, material back · scrap packs · undo barcode · cancel DMS order · mid-month stock count]
+
+  R1 -- "material OK, or start what is available" --> R2
+  R2 -- "after barcode: Customer PO → reserved · Open pool → fill pre-bookings, then on sale" --> R3
+  R3 ~~~ NOTE
+
+  classDef gate fill:#4a3410,stroke:#e0a030,color:#fff3d6
+  classDef decide fill:#2a1e4a,stroke:#8a6fd6,color:#ece6ff
+  classDef note fill:#0b0f19,stroke:#8fa6d6,stroke-dasharray:5 5,color:#c9d4ec
+  classDef done fill:#143a2a,stroke:#3fae7a,color:#dcf5e8
+  class SEND gate
+  class Q1,Q2 decide
+  class NOTE note
+  class DSP,CM done

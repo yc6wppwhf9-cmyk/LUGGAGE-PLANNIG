@@ -54,8 +54,9 @@ CREATE TABLE items (
 	reserved INTEGER DEFAULT '0' NOT NULL, 
 	dispatched INTEGER DEFAULT '0' NOT NULL, 
 	ordered INTEGER DEFAULT '0' NOT NULL, 
-	bom JSONB NOT NULL, 
+	scrapped INTEGER DEFAULT '0' NOT NULL, 
 	carried BOOLEAN DEFAULT false NOT NULL, 
+	bom JSONB NOT NULL, 
 	PRIMARY KEY (id)
 );
 CREATE INDEX ix_items_sku ON items (sku);
@@ -90,6 +91,17 @@ CREATE TABLE meta (
 	PRIMARY KEY (key)
 );
 ALTER TABLE meta ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE months (
+	id SERIAL NOT NULL, 
+	label VARCHAR(40) NOT NULL, 
+	closed_at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	closed_by VARCHAR(80), 
+	summary JSONB NOT NULL, 
+	data JSONB NOT NULL, 
+	PRIMARY KEY (id)
+);
+ALTER TABLE months ENABLE ROW LEVEL SECURITY;
 
 CREATE TABLE orders (
 	id SERIAL NOT NULL, 
@@ -137,6 +149,7 @@ CREATE TABLE requests (
 	shipped_at TIMESTAMP WITH TIME ZONE, 
 	received FLOAT DEFAULT '0', 
 	received_at TIMESTAMP WITH TIME ZONE, 
+	container VARCHAR(60), 
 	PRIMARY KEY (id), 
 	UNIQUE (no)
 );
@@ -197,4 +210,3 @@ CREATE TABLE lots (
 );
 CREATE INDEX ix_lots_item_id ON lots (item_id);
 ALTER TABLE lots ENABLE ROW LEVEL SECURITY;
-

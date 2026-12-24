@@ -60,10 +60,10 @@ items = Table('items', md,
               Column('name', String(200)), Column('channel', String(120)), Column('po', String(120), nullable=False, server_default=''),
               Column('rate', Float),
               *[Column(c, Integer, nullable=False, server_default='0') for c in
-                ('plan', 'draft', 'released', 'open', 'reserved', 'dispatched', 'ordered')],
-              Column('bom', J, nullable=False),
-              # left over from an earlier month: finished packs, batches or customers still to serve
-              Column('carried', Boolean, nullable=False, server_default=text('false')))
+                ('plan', 'draft', 'released', 'open', 'reserved', 'dispatched', 'ordered', 'scrapped')],
+              # carried: stock or work brought over from last month; it is not part of this month's plan
+              Column('carried', Boolean, nullable=False, server_default=text('false')),
+              Column('bom', J, nullable=False))
 
 plan_rows = Table('plan_rows', md,
                   Column('id', Integer, primary_key=True), Column('plant', String(20)), Column('sku', String(200)),
@@ -81,7 +81,8 @@ requests = Table('requests', md,
                  Column('id', Integer, primary_key=True), Column('no', String(20), nullable=False, unique=True),
                  Column('plant', String(20)), Column('key', String(200)), Column('name', String(200)), Column('unit', String(40)),
                  Column('qty', Float), Column('status', String(20)), Column('raised_at', TS), Column('raised_by', String(80)),
-                 Column('shipped_at', TS), Column('received', Float, server_default='0'), Column('received_at', TS))
+                 Column('shipped_at', TS), Column('received', Float, server_default='0'), Column('received_at', TS),
+                 Column('container', String(60)))
 
 bookings = Table('bookings', md,
                  Column('id', Integer, primary_key=True), Column('no', String(20), nullable=False, unique=True),
@@ -99,12 +100,20 @@ orders = Table('orders', md,
                Column('qty', Integer), Column('rate', Float), Column('amount', Float), Column('distributor', String(120)),
                Column('status', String(20)), Column('placed_at', TS), Column('dispatched_at', TS), Column('lines', J))
 
+# One row per closed month: the figures and every record as they stood at close
+months = Table('months', md,
+               Column('id', Integer, primary_key=True), Column('label', String(40), nullable=False),
+               Column('closed_at', TS, nullable=False), Column('closed_by', String(80)),
+               Column('summary', J, nullable=False), Column('data', J, nullable=False))
+
 activity = Table('activity', md,
                  Column('id', Integer, primary_key=True), Column('at', TS, nullable=False, index=True),
                  Column('who', String(80)), Column('team', String(40)), Column('msg', Text))
 
 # Changes to tables that may already exist (create_all only adds missing tables). Safe to repeat.
 UPGRADES = [
+    'ALTER TABLE items ADD COLUMN IF NOT EXISTS scrapped INTEGER DEFAULT 0 NOT NULL',
+    'ALTER TABLE requests ADD COLUMN IF NOT EXISTS container VARCHAR(60)',
     'ALTER TABLE lots ADD COLUMN IF NOT EXISTS received INTEGER DEFAULT 0 NOT NULL',
     'ALTER TABLE items ADD COLUMN IF NOT EXISTS carried BOOLEAN DEFAULT false NOT NULL',
     'ALTER TABLE bookings ALTER COLUMN item_id DROP NOT NULL',
