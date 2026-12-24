@@ -88,7 +88,7 @@ export function Bookings() {
             { label: 'Packs allocated', value: fmt(active.reduce((a, b) => a + b.allocated, 0)) },
             { label: 'Waiting for production', value: fmt(active.reduce((a, b) => a + b.qty - b.allocated - b.sent, 0)) },
           ]} />
-          <Panel title="Reservations" acts={<><Chips value={show} options={['Active', 'Dispatched', 'Released', 'Expired', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}>
+          <Panel title="Reservations" acts={<><Chips value={show} options={['Active', 'Dispatched', 'Released', 'Expired', 'Cancelled', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}>
             {rows.length ? (
               <div className="scroll"><table>
                 <thead><tr><th>No.</th><th>Customer</th><th>FG INV</th><th>From</th><th className="n">Packs</th><th>Allocated</th><th>Type</th><th>State</th><th /></tr></thead>
@@ -106,7 +106,13 @@ export function Bookings() {
                         if (await ask({ title: `Release ${b.no}?`, text: `${fmt(b.qty)} packs for ${b.customer} go back on sale.`, ok: 'Release', danger: true }))
                           run(() => api.post(`/bookings/${b.no}/release`))
                       }}>Release</button>
-                    </>}</div></td>
+                    </>}
+                    {can('book') && b.state === 'Active' && b.type === 'Booking' && (
+                      <button className="ghost" onClick={async () => {
+                        if (await ask({ title: `Cancel ${b.no}?`, text: `${b.customer} gives up ${fmt(b.qty - b.sent)} packs${b.sent ? `; the ${fmt(b.sent)} already sent stay sent` : ''}. Allocated packs go to the next booking in line, then back on sale.`, ok: 'Cancel booking', danger: true }))
+                          run(() => api.post(`/bookings/${b.no}/cancel`))
+                      }}>Cancel booking</button>
+                    )}</div></td>
                   </tr>
                 ))}</tbody>
               </table></div>

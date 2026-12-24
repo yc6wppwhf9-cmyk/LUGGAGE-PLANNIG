@@ -204,12 +204,12 @@ export function Settings() {
           </Panel>
           {admin && (
             <Panel title="New month">
-              <div className="set"><div className="line"><div><b>Clear the workspace</b><p>Removes the BOM, plant stock, plan, batches, requests and bookings so the next month starts clean. Activity and team stay.</p></div>
+              <div className="set"><div className="line"><div><b>Open a new month</b><p>Closes this month and unlocks the BOM and plan. Finished stock, running batches, open bookings, unshipped orders, material stock and requests are carried over. Packs that were never started are not: put them in the new plan.</p></div>
                 <button style={{ background: 'var(--bad)', color: '#fff' }} onClick={async () => {
-                  const v = await ask({ title: 'Clear the workspace?', text: 'This cannot be undone. Type CLEAR to confirm.', fields: [{ name: 'word', label: 'Confirm', required: true }], ok: 'Clear', danger: true,
-                    check: (x) => (x.word.trim().toUpperCase() === 'CLEAR' ? null : 'Type CLEAR to confirm.') })
+                  const v = await ask({ title: 'Open a new month?', text: 'This removes the current BOM and plan and cannot be undone. Type CLOSE to confirm.', fields: [{ name: 'word', label: 'Confirm', required: true }], ok: 'Open new month', danger: true,
+                    check: (x) => (x.word.trim().toUpperCase() === 'CLOSE' ? null : 'Type CLOSE to confirm.') })
                   if (v) run(() => api.post('/cycle/reset'))
-                }}>Clear workspace</button></div></div>
+                }}>Open new month</button></div></div>
             </Panel>
           )}
         </>

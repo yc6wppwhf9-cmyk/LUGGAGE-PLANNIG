@@ -2,12 +2,12 @@
 the rule, writes the change and one line of activity, or changes nothing at all."""
 from datetime import timedelta
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 
 from . import db as T
 from .db import get_meta, log as _log, next_no, one, rows, set_meta, tx
-from .engine import STAGES, Snapshot, coverage_at_import, explode, group_plan, rnd
-from .errors import NotFound, UserError
+from .engine import STAGES, Snapshot, coverage_at_import, dms_rate, explode, group_plan, rnd
+from .errors import Conflict, NotFound, UserError
 from .parsing import norm
 
 TEAM = {'admin': 'Admin', 'planning': 'Planning', 'warehouse': 'Warehouse', 'production': 'Production',
@@ -67,8 +67,14 @@ async def update_cycle(c, **changes):
     await set_meta(c, 'cycle', cy)
 
 
-async def mark_started(c):
-    await update_cycle(c, started=True)
+async def mark_started(c, *lines):
+    """Lock the month's inputs. Work on lines carried from an earlier month (pass them) does not count,
+    and neither does anything before this month's plan is loaded: otherwise a DMS order for last month's
+    stock would stop Planning loading the new files."""
+    if lines and all(x['carried'] for x in lines):
+        return
+    if await one(c, select(T.items.c.id).where(~T.items.c.carried).limit(1)):
+        await update_cycle(c, started=True)
 
 
 def _ids(rs):
@@ -79,7 +85,9 @@ def _ids(rs):
 
 async def snapshot(c):
     return Snapshot(_ids(await rows(c, select(T.items))), await rows(c, select(T.lots)),
-                    _ids(await rows(c, select(T.bookings))), await rows(c, select(T.orders)),
+                    # closed months' bookings have no line and their orders no lines: history, not stock
+                    _ids(await rows(c, select(T.bookings).where(T.bookings.c.item_id.is_not(None)))),
+                    await rows(c, select(T.orders).where(func.jsonb_array_length(T.orders.c.lines) > 0)),
                     await rows(c, select(T.materials)), await rows(c, select(T.requests)))
 
 
@@ -114,19 +122,26 @@ async def _ensure_materials(c):
 
 
 async def _clear_plan(c):
-    for t in (T.lots, T.bookings, T.orders, T.requests, T.plan_rows, T.items):
-        await c.execute(delete(t))
+    """Drop this month's plan lines. Only called before work starts, so they have no batches or
+    bookings; lines carried from earlier months stay."""
+    await c.execute(delete(T.plan_rows))
+    await c.execute(delete(T.items).where(~T.items.c.carried))
 
 
 async def upload_bom(rows_in, summary, filename, user):
     async with tx() as c:
-        check(not (await cycle(c)).get('started'), 'Work has started on this month. Clear the workspace to load a new BOM.')
+        check(not (await cycle(c)).get('started'), 'Work has started on this month. An admin can open a new month to load a new BOM.')
         boms, info, subs = explode(rows_in)
         comps, names = {}, {}
         for lst in boms.values():
             for x in lst:
                 comps.setdefault(x['key'], {'key': x['key'], 'code': x['code'], 'name': x['name']})
                 names[norm(x['name'])] = x['key']
+        # keep the names of components that carried lines and existing stock still use
+        for x in (await _components(c))[0]:
+            comps.setdefault(x['key'], x)
+            names.setdefault(norm(x['name']), x['key'])
+        n_comps = len({x['key'] for lst in boms.values() for x in lst})
         await c.execute(delete(T.bom_rows))
         await c.execute(delete(T.boms))
         if rows_in:
@@ -142,7 +157,7 @@ async def upload_bom(rows_in, summary, filename, user):
         await set_meta(c, 'cycle', cy)
         msg = f'Bill of materials loaded · {summary}'
         await log(c, user, msg)
-        return {'message': msg, 'finished_goods': len(boms), 'components': len(comps)}
+        return {'message': msg, 'finished_goods': len(boms), 'components': n_comps}
 
 
 def _stock_key(r, names):
@@ -163,6 +178,17 @@ async def upload_stock(plant, rows_in, summary, filename, user):
                     seen.add(k)
                     docs.append({'plant': plant, 'key': k, 'code': r['code'], 'name': r['component'], 'unit': r['unit'],
                                  'on_hand': r['qty'], 'in_transit': 0})
+            # material already on its way still has to arrive, whether or not the file lists it
+            transit = {}
+            for q in await rows(c, select(T.requests).where(T.requests.c.plant == plant,
+                                                            T.requests.c.status.in_(['Requested', 'In transit']))):
+                t = transit.setdefault(q['key'], {'plant': plant, 'key': q['key'], 'code': q['key'], 'name': q['name'],
+                                                  'unit': q['unit'], 'on_hand': 0, 'in_transit': 0})
+                if q['status'] == 'In transit':
+                    t['in_transit'] = rnd(t['in_transit'] + q['qty'])
+            for d in docs:
+                d['in_transit'] = transit.pop(d['key'], d)['in_transit']
+            docs += transit.values()
             if docs:
                 await c.execute(insert(T.materials), docs)
             await _ensure_materials(c)
@@ -194,13 +220,16 @@ async def upload_stock(plant, rows_in, summary, filename, user):
 
 async def upload_plan(rows_in, summary, filename, user):
     async with tx() as c:
-        check(not (await cycle(c)).get('started'), 'Work has started on this month. Clear the workspace to load a new plan.')
+        check(not (await cycle(c)).get('started'), 'Work has started on this month. An admin can open a new month to load a new plan.')
         bl = await rows(c, select(T.boms))
         check(bl, 'Load the bill of materials first.')
         boms = {b['fg_key']: b['comps'] for b in bl}
         info = {b['fg_key']: {'sku': b['sku'], 'name': b['name']} for b in bl}
         its = group_plan(rows_in, boms, info)
         await _clear_plan(c)
+        last = (await c.execute(select(func.coalesce(func.max(T.items.c.priority), 0)))).scalar_one()
+        for x in its:  # carried lines come first
+            x['priority'] += last
         await c.execute(insert(T.items), its)
         await c.execute(insert(T.plan_rows), [dict(r) for r in rows_in])
         await _ensure_materials(c)
@@ -216,14 +245,35 @@ async def upload_plan(rows_in, summary, filename, user):
 
 
 async def reset_cycle(user):
+    """Close the month. The BOM and plan go; everything still live is carried: finished packs, running
+    batches, open bookings, unshipped DMS orders, material balances and requests. Finished orders and
+    bookings stay as history but no longer count towards the plan."""
     async with tx() as c:
-        await _clear_plan(c)
+        s = await snapshot(c)
+        await c.execute(update(T.bookings).where(T.bookings.c.state != 'Active').values(item_id=None))
+        await c.execute(update(T.orders).where(T.orders.c.status != 'Processing').values(lines=[]))
+        kept, ready, work, unstarted = 0, 0, 0, 0
+        for i in s.order:
+            unstarted += max(0, s.left(i))
+            vals = s.carry(i)
+            if vals:
+                kept += 1
+                ready += s.items[i]['open'] + s.items[i]['reserved']
+                work += s.work(i)
+                await c.execute(update(T.items).where(T.items.c.id == i).values(priority=kept, **vals))
+            else:
+                await c.execute(delete(T.items).where(T.items.c.id == i))
+        await c.execute(delete(T.plan_rows))
         await c.execute(delete(T.bom_rows))
         await c.execute(delete(T.boms))
-        await c.execute(delete(T.materials))
-        await c.execute(delete(T.meta).where(T.meta.c.key.in_(['cycle', 'components'])))
-        await log(c, user, 'Workspace cleared for a new month')
-        return {'message': 'Workspace cleared. Load the BOM, plant stock and the plan for the new month.'}
+        await c.execute(delete(T.meta).where(T.meta.c.key == 'cycle'))
+        msg = 'New month opened'
+        if kept:
+            msg += f' · {kept} line{"s" if kept != 1 else ""} carried over with {ready} ready packs and {work} in process'
+        if unstarted:
+            msg += f' · {unstarted} packs were never started: add any still needed to the new plan'
+        await log(c, user, msg)
+        return {'message': msg, 'carried': kept, 'ready': ready, 'in_process': work, 'not_started': unstarted}
 
 
 # ------------------------------------------------------------------ plan
@@ -251,6 +301,18 @@ async def set_draft(item_id, qty, user):
         return {'message': f'Draft plan updated for {x["sku"]}'}
 
 
+async def set_rate(item_id, rate, user):
+    """The DMS sells a SKU at one rate, so an open-pool rate applies to all its open-pool lines."""
+    async with tx() as c:
+        x = await _item(c, item_id)
+        r = amount(rate, 1e7, 0.01, 'Rate')
+        same = (T.items.c.sku == x['sku']) & (T.items.c.po == '')
+        await c.execute(update(T.items).where(T.items.c.id == x['id'] if x['po'] else same).values(rate=r))
+        msg = f'Rate for {x["sku"]}' + (f' on {x["po"]}' if x['po'] else '') + f' set to {r:.10g}'
+        await log(c, user, msg)
+        return {'message': msg}
+
+
 async def send_plan(user):
     async with tx() as c:
         s = await snapshot(c)
@@ -259,7 +321,8 @@ async def send_plan(user):
             check(x['draft'] >= x['plan'] - s.left(i), f'The draft for {x["sku"]} is below work already started.')
         for i in s.order:
             await c.execute(update(T.items).where(T.items.c.id == i).values(plan=s.items[i]['draft']))
-        await update_cycle(c, plan_sent_at=stamp(), started=True)
+        await update_cycle(c, plan_sent_at=stamp())
+        await mark_started(c)
         await log(c, user, 'Monthly plan sent to Production')
         return {'message': 'Monthly plan sent to Production'}
 
@@ -350,7 +413,7 @@ async def start_lot(item_id, qty, eta, user):
                                 .values(on_hand=T.materials.c.on_hand - use))
         no = await next_no(c, 'lot', 'B-')
         await c.execute(insert(T.lots).values(no=no, item_id=x['id'], qty=q, stage=0, eta=eta, plant=x['plant'], started_at=T.now()))
-        await mark_started(c)
+        await mark_started(c, x)
         await log(c, user, f'{no} started · {q} packs of {x["name"]} at {x["plant"]}')
         return {'message': f'{no} started', 'no': no}
 
@@ -408,7 +471,7 @@ async def barcode_lot(no, qty, user):
 
 # ------------------------------------------------------------------ sales
 
-async def _reserve(c, item_id, source, kind, customer, qty, dist=None):
+async def _reserve(c, item_id, source, kind, customer, qty, dist=None, ref=None):
     s = await snapshot(c)
     x = await _item(c, item_id)
     check(not x['po'], 'Customer PO lines are already reserved for their customer.')
@@ -424,10 +487,10 @@ async def _reserve(c, item_id, source, kind, customer, qty, dist=None):
     if source == 'SOH':
         await c.execute(update(T.items).where(T.items.c.id == x['id']).values(open=x['open'] - q))
     await c.execute(insert(T.bookings).values(
-        no=no, item_id=x['id'], sku=x['sku'], qty=q, customer=customer, source=source, type=kind,
+        no=no, item_id=x['id'], sku=x['sku'], name=x['name'], ref=ref, qty=q, customer=customer, source=source, type=kind,
         allocated=q if source == 'SOH' else 0, sent=0, created_at=t,
         expires_at=t + timedelta(hours=st['hold_hours']) if kind == '48h hold' else None, state='Active', distributor=dist))
-    await mark_started(c)
+    await mark_started(c, x)
     return no, q
 
 
@@ -468,6 +531,22 @@ async def release_booking(no, user):
         await _close_hold(c, b, 'Released')
         await log(c, user, f'{no} released')
         return {'message': f'{no} released'}
+
+
+async def _cancel_booking(c, b):
+    """Packs not yet sent go back on sale; packs already sent stay sent. Returns what was cancelled."""
+    check(b['state'] == 'Active', f'This booking is already {b["state"].lower()}.')
+    await _close_hold(c, b, 'Cancelled')
+    return b['qty'] - b['sent']
+
+
+async def cancel_booking(no, user):
+    async with tx() as c:
+        b = await _booking(c, no)
+        n = await _cancel_booking(c, b)
+        msg = f'{no} cancelled · {n} packs for {b["customer"]} given up'
+        await log(c, user, msg)
+        return {'message': msg}
 
 
 async def expire_holds():
@@ -530,6 +609,8 @@ async def dms_order(sku, qty, distributor, ref=None):
         if ref:
             old = await one(c, select(T.orders).where(T.orders.c.ref == ref))
             if old:  # the DMS retried the same checkout: same answer, no second order
+                if (old['sku'], old['qty'], old['distributor']) != (sku, qty, distributor):
+                    raise Conflict(f'Reference {ref} was already used for a different order.')
                 return order_out(old)
         st = await settings(c)
         check(st['sync_on'], 'Luggage ordering on the DMS is paused.')
@@ -537,6 +618,8 @@ async def dms_order(sku, qty, distributor, ref=None):
         lines = await rows(c, select(T.items).where(T.items.c.sku == sku, T.items.c.po == '').order_by(T.items.c.priority))
         check(lines, 'This SKU is not in the luggage plan.')
         have = sum(x['open'] for x in lines)
+        rate = dms_rate(lines)
+        check(rate, f'No rate is set for {sku} yet, so it cannot be ordered.')
         check(have >= st['min_order'], f'Only {have} packs left, below the minimum order of {st["min_order"]}.')
         q = whole(qty, have, st['min_order'], 'Packs')
         taken, r = [], q
@@ -547,11 +630,11 @@ async def dms_order(sku, qty, distributor, ref=None):
                 taken.append({'item_id': x['id'], 'qty': k})
                 r -= k
         no = await next_no(c, 'order', 'ORD-', 10480)
-        rate = next((x['rate'] for x in lines if x['rate'] is not None), None)
-        o = {'no': no, 'ref': ref, 'sku': sku, 'name': lines[0]['name'], 'qty': q, 'rate': rate, 'amount': q * (rate or 0),
+        o = {'no': no, 'ref': ref, 'sku': sku, 'name': lines[0]['name'], 'qty': q, 'rate': rate, 'amount': q * rate,
              'distributor': distributor, 'status': 'Processing', 'placed_at': T.now(), 'lines': taken}
         await c.execute(insert(T.orders).values(**o))
-        await mark_started(c)
+        used = {t['item_id'] for t in taken}
+        await mark_started(c, *[x for x in lines if x['id'] in used])
         await _log(c, distributor, DMS, f'{distributor} ordered {q} packs of {sku} · {no}')
         return order_out(o)
 
@@ -568,8 +651,14 @@ async def dms_cancel(no, distributor=None):
         return {'message': f'Order {no} cancelled'}
 
 
-async def dms_book(sku, qty, distributor):
+async def dms_book(sku, qty, distributor, ref=None):
     async with tx() as c:
+        if ref:
+            old = await rows(c, select(T.bookings).where(T.bookings.c.ref == ref).order_by(T.bookings.c.id))
+            if old:  # a retry: same answer, no second booking
+                if (old[0]['sku'], sum(b['qty'] for b in old), old[0]['distributor']) != (sku, qty, distributor):
+                    raise Conflict(f'Reference {ref} was already used for a different booking.')
+                return {'message': f'{qty} packs pre-booked', 'bookings': [b['no'] for b in old]}
         st = await settings(c)
         check(st['sync_on'], 'Luggage booking on the DMS is paused.')
         check(sku not in st['hidden_skus'], 'This SKU is not on sale on the DMS.')
@@ -580,13 +669,22 @@ async def dms_book(sku, qty, distributor):
         for i in ids:
             k = min(r, s.free(i))
             if k:
-                no, _ = await _reserve(c, i, 'Incoming', 'Booking', distributor, k, dist=distributor)
+                no, _ = await _reserve(c, i, 'Incoming', 'Booking', distributor, k, dist=distributor, ref=ref)
                 made.append(no)
                 r -= k
             if not r:
                 break
         await _log(c, distributor, DMS, f'{distributor} pre-booked {q} packs of {sku} · {", ".join(made)}')
         return {'message': f'{q} packs pre-booked', 'bookings': made}
+
+
+async def dms_cancel_booking(no, distributor):
+    async with tx() as c:
+        b = await one(c, select(T.bookings).where(T.bookings.c.no == no))
+        check(b and b['distributor'] == distributor, 'Booking not found.')  # never another distributor's, or Sales' own
+        n = await _cancel_booking(c, b)
+        await _log(c, distributor, DMS, f'{distributor} cancelled pre-booking {no} · {n} packs')
+        return {'message': f'Booking {no} cancelled'}
 
 
 # ------------------------------------------------------------------ admin

@@ -57,7 +57,7 @@ The first start creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. That on
 | production | start batches, move stages, barcode |
 | sales | holds and bookings |
 | viewer | look only |
-| admin | everything, plus team, settings and clearing the month |
+| admin | everything, plus team, settings and opening a new month |
 
 ## 3. Web app (`frontend/`)
 
@@ -94,17 +94,27 @@ Plan details:
 
 Stock details: before the month starts, a stock file is the plant's opening stock. After that it is a stock count that sets on-hand.
 
+### Opening a new month
+
+**Admin → Settings → Open new month** removes the BOM and plan and unlocks the files. Then load BOM → stock → plan as usual.
+
+- **Carried over:** finished packs, running batches, open holds and bookings, unshipped DMS orders, material stock and open requests. Those lines show as "carried over" in the plan, and stay on sale on the DMS throughout.
+- **Kept as history:** shipped and cancelled orders and bookings.
+- **Not carried:** packs that were never started. Put any still needed, including the rest of a customer PO, in the new plan.
+- If the new plan has a different rate for a carried FG, the DMS charges the new rate.
+
 ## 5. DMS integration
 
 Every call sends the header `X-Luggage-Key: <DMS_KEY>`.
 
 | Call | Purpose |
 |---|---|
-| `GET /api/dms/stock` | `{version, at, sync_on, min_order, skus:[{sku, name, rate, open, incoming, next_ready}]}`. "Ready stock" = `open`, "Arriving soon" = `incoming`. Poll it, or reload when `version` changes. |
-| `POST /api/dms/orders` `{sku, qty, distributor, ref}` | Places an order from ready stock. Send the DMS order id as `ref`: a retry with the same `ref` returns the same order and never doubles. |
+| `GET /api/dms/stock` | `{version, at, sync_on, min_order, skus:[{sku, name, rate, orderable, open, incoming, next_ready}]}`. "Ready stock" = `open`, "Arriving soon" = `incoming`. Poll it, or reload when `version` changes. `orderable` is false while no rate is set: orders are refused until Planning sets one in Production plan. |
+| `POST /api/dms/orders` `{sku, qty, distributor, ref}` | Places an order from ready stock. Send the DMS order id as `ref`: a retry with the same `ref` returns the same order and never doubles. The same `ref` with a different SKU, quantity or distributor gets HTTP 409. |
 | `POST /api/dms/orders/{no}/cancel?distributor=` | Cancels while still processing. Packs go back on sale. |
 | `GET /api/dms/orders?distributor=` | The distributor's luggage orders and their status. |
-| `POST /api/dms/bookings` `{sku, qty, distributor}` | Pre-books incoming stock. It fills automatically, oldest first, as packs are barcoded. |
+| `POST /api/dms/bookings` `{sku, qty, distributor, ref}` | Pre-books incoming stock. It fills automatically, oldest first, as packs are barcoded. Always send `ref`: it works as for orders, and without it a retry books twice. |
+| `POST /api/dms/bookings/{no}/cancel?distributor=` | Cancels the distributor's own pre-booking (`distributor` is required). Packs not yet sent go back on sale. |
 | `GET /api/dms/bookings?distributor=` | The distributor's pre-bookings. |
 
 On the DMS side, luggage SKUs should come from `/api/dms/stock` instead of the ERP stock import.

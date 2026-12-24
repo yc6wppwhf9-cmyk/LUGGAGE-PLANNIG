@@ -47,7 +47,7 @@ export function Inputs() {
           ]} />
           <Panel title="Files for this month" acts={d.started ? <Pill tone="warn">Month in progress</Pill> : <Pill>Not started</Pill>}
             note={d.started
-              ? 'Work has started, so the BOM and plan are locked. Stock files now count as stock checks. An admin can clear the workspace in Settings for a new month.'
+              ? 'Work has started, so the BOM and plan are locked. Stock files now count as stock checks. An admin can open the new month in Settings.'
               : 'Load in this order: BOM → stock → plan. Loading a new BOM clears the plan.'}>
             <div className="imports">
               {INPUTS.map((inp) => {
@@ -88,9 +88,9 @@ export function Inputs() {
           )}
           {can('admin') && !d.started && d.inputs.bom && (
             <small>Wrong month loaded? <button className="link" onClick={async () => {
-              if (await ask({ title: 'Clear the workspace?', text: 'This removes the BOM, stock, plan and all work recorded for the month.', ok: 'Clear', danger: true }))
+              if (await ask({ title: 'Clear the BOM and plan?', text: 'Removes the BOM and plan you loaded. Stock and anything carried from earlier months stay.', ok: 'Clear', danger: true }))
                 run(() => api.post('/cycle/reset'))
-            }}>Clear the workspace</button></small>
+            }}>Clear the BOM and plan</button></small>
           )}
         </>
       )
@@ -113,6 +113,14 @@ export function Plan() {
       fields: [{ name: 'qty', label: 'Planned packs', type: 'number', value: x.draft, min: Math.max(1, x.started), max: x.po ? x.ordered : 100000, step: 1 }],
     })
     if (v) run(() => api.post(`/plan/${x.id}/draft`, v))
+  }
+
+  async function editRate(x) {
+    const v = await ask({
+      title: `Rate · ${x.sku}`, text: x.po ? `${x.name}. Applies to ${x.po}.` : `${x.name}. Applies to every open-pool line of this FG: it is the price on the DMS.`,
+      fields: [{ name: 'rate', label: 'Rate (₹ per pack)', type: 'number', value: x.rate || '', min: 0.01 }],
+    })
+    if (v) run(() => api.post(`/plan/${x.id}/rate`, v))
   }
 
   return (
@@ -145,8 +153,8 @@ export function Plan() {
                 <tbody>{rows.map((x) => (
                   <tr key={x.id}>
                     <td>{x.priority}</td><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td>
-                    <td>{x.channel || '—'}<small>{x.po || 'Open pool (DMS)'}</small></td>
-                    <td className="n">{money(x.rate)}</td>
+                    <td>{x.channel || '—'}<small>{x.po || 'Open pool (DMS)'}{x.carried && ' · carried over'}</small></td>
+                    <td className="n">{can('send_plan') ? <button className="link" onClick={() => editRate(x)} title="Change the rate">{x.rate ? money(x.rate) : 'Set rate'}</button> : money(x.rate)}</td>
                     <td className="n">
                       {can('send_plan') ? <button className="link" onClick={() => editDraft(x)} title="Change the plan">{fmt(x.draft)}</button> : fmt(x.plan)}
                       {x.draft !== x.plan && <small>was {fmt(x.plan)}</small>}

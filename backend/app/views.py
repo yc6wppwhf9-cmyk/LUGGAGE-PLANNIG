@@ -41,7 +41,7 @@ def item_row(s, i):
             'packed': s.work(i, lambda st: st == 3), 'to_start': max(0, s.left(i)), 'can_make': s.can(i),
             'limited_by': s.limited_by(i), 'open': x['open'], 'reserved': x['reserved'], 'held': s.held(i),
             'free_incoming': max(0, s.free(i)), 'to_ship': s.to_ship(i), 'dispatched': s.shipped(i),
-            'started': x['plan'] - s.left(i)}
+            'started': x['plan'] - s.left(i), 'carried': x['carried']}
 
 
 async def overview():
@@ -121,10 +121,12 @@ async def finished_goods():
 
 async def bookings():
     s = await snap()
+    async with read() as c:  # every month's bookings, not only the live ones
+        bs = await fetch(c, select(T.bookings).order_by(T.bookings.c.id.desc()))
     out = []
-    for b in sorted(s.bookings, key=lambda b: b['created_at'], reverse=True):
+    for b in bs:
         x = s.items.get(b['item_id'], {})
-        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'sku': b['sku'], 'name': x.get('name', ''),
+        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'sku': b['sku'], 'name': x.get('name') or b['name'] or '',
                     'customer': b['customer'], 'source': b['source'], 'type': b['type'], 'qty': b['qty'],
                     'allocated': b['allocated'], 'sent': b.get('sent', 0), 'state': b['state'],
                     'expires_at': b.get('expires_at'), 'created_at': b['created_at'], 'distributor': b.get('distributor')})
@@ -194,6 +196,10 @@ async def dashboard():
     st = await settings()
     if not st['sync_on']:
         alerts.append({'level': 'bad', 'title': 'DMS sync is paused', 'detail': 'Distributors cannot order or book luggage', 'go': '/admin/settings'})
+    norate = [k['sku'] for k in s.dms_skus() if not k['orderable'] and k['open'] and k['sku'] not in st['hidden_skus']]
+    if norate:
+        alerts.append({'level': 'bad', 'title': f'{len(norate)} SKU{"s" if len(norate) > 1 else ""} in stock with no rate',
+                       'detail': 'Distributors cannot order until Planning sets a rate: ' + ', '.join(norate[:5]), 'go': '/planning/plan'})
     plan = sum(x['plan'] for x in rows)
     shipped = sum(x['dispatched'] for x in rows)
     async with read() as c:

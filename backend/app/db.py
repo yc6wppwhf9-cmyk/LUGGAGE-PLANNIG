@@ -57,7 +57,9 @@ items = Table('items', md,
               Column('rate', Float),
               *[Column(c, Integer, nullable=False, server_default='0') for c in
                 ('plan', 'draft', 'released', 'open', 'reserved', 'dispatched', 'ordered')],
-              Column('bom', J, nullable=False))
+              Column('bom', J, nullable=False),
+              # left over from an earlier month: finished packs, batches or customers still to serve
+              Column('carried', Boolean, nullable=False, server_default=text('false')))
 
 plan_rows = Table('plan_rows', md,
                   Column('id', Integer, primary_key=True), Column('plant', String(20)), Column('sku', String(200)),
@@ -77,11 +79,13 @@ requests = Table('requests', md,
 
 bookings = Table('bookings', md,
                  Column('id', Integer, primary_key=True), Column('no', String(20), nullable=False, unique=True),
-                 Column('item_id', Integer, ForeignKey('items.id', ondelete='CASCADE'), nullable=False, index=True),
-                 Column('sku', String(200)), Column('qty', Integer), Column('customer', String(80)),
+                 # empty once a closed month's finished booking is history only
+                 Column('item_id', Integer, ForeignKey('items.id', ondelete='CASCADE'), index=True),
+                 Column('sku', String(200)), Column('name', String(200)), Column('qty', Integer), Column('customer', String(80)),
                  Column('source', String(20)), Column('type', String(20)),
                  Column('allocated', Integer, server_default='0'), Column('sent', Integer, server_default='0'),
-                 Column('created_at', TS), Column('expires_at', TS), Column('state', String(20)), Column('distributor', String(120)))
+                 Column('created_at', TS), Column('expires_at', TS), Column('state', String(20)), Column('distributor', String(120)),
+                 Column('ref', String(120), index=True))  # one DMS pre-booking can span several plan lines
 
 orders = Table('orders', md,
                Column('id', Integer, primary_key=True), Column('no', String(20), nullable=False, unique=True),
@@ -92,6 +96,15 @@ orders = Table('orders', md,
 activity = Table('activity', md,
                  Column('id', Integer, primary_key=True), Column('at', TS, nullable=False, index=True),
                  Column('who', String(80)), Column('team', String(40)), Column('msg', Text))
+
+# Changes to tables that may already exist (create_all only adds missing tables). Safe to repeat.
+UPGRADES = [
+    'ALTER TABLE items ADD COLUMN IF NOT EXISTS carried BOOLEAN DEFAULT false NOT NULL',
+    'ALTER TABLE bookings ALTER COLUMN item_id DROP NOT NULL',
+    'ALTER TABLE bookings ADD COLUMN IF NOT EXISTS name VARCHAR(200)',
+    'ALTER TABLE bookings ADD COLUMN IF NOT EXISTS ref VARCHAR(120)',
+    'CREATE INDEX IF NOT EXISTS ix_bookings_ref ON bookings (ref)',
+]
 
 engine = None
 
@@ -107,6 +120,8 @@ def connect(url=None):
 async def create_tables():
     async with engine.begin() as c:
         await c.run_sync(md.create_all)
+        for sql in UPGRADES:
+            await c.execute(text(sql))
         # Supabase publishes the public schema through its REST API. The app talks to Postgres directly,
         # so row level security with no policies keeps every table closed to that API.
         for t in md.sorted_tables:

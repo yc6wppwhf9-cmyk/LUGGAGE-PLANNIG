@@ -19,6 +19,12 @@ def rnd(n):
     return round(n + 0.0, 6)
 
 
+def dms_rate(lines):
+    """The one rate the DMS charges for a SKU: this month's plan first, then carried stock.
+    None when nobody has set one (a zero rate counts as not set)."""
+    return next((x['rate'] for x in sorted(lines, key=lambda x: (x['carried'], x['priority'])) if x['rate']), None)
+
+
 def explode(bom_rows):
     """Break sub-assemblies (an RM INV that is itself an FG INV in the file) down to raw
     materials. Returns ({fg_key: [{key, code, name, qty}]}, {fg_key: {sku, name}}, subs)."""
@@ -222,20 +228,38 @@ class Snapshot:
         out.sort(key=lambda r: (rank[r['status']], -r['short'], r['plant'], r['name']))
         return out
 
+    def carry(self, i):
+        """What a line takes into the next month, or None when nothing is left on it. Packs already
+        shipped and packs never started stay behind."""
+        x, work = self.items[i], self.work(i)
+        if x['po']:
+            released = x['reserved']
+        else:
+            # packs already sent on a booking that is still open stay counted, so the booking adds up
+            active = [b for b in self.bookings if b['item_id'] == i and b['state'] == 'Active']
+            released = x['open'] + self.to_ship(i) + sum(b['allocated'] + b['sent'] for b in active)
+        total = released + work
+        if not total:
+            return None
+        return {'plan': total, 'draft': total, 'released': released, 'dispatched': 0,
+                'ordered': total if x['po'] else 0, 'carried': True}
+
     def dms_skus(self):
         """What distributors see: open stock and free incoming per FG, open-pool lines only."""
-        m = {}
+        m, lines = {}, {}
         for i in self.order:
             x = self.items[i]
             if x['po']:
                 continue
-            s = m.setdefault(x['sku'], {'sku': x['sku'], 'name': x['name'], 'rate': x['rate'], 'open': 0,
+            lines.setdefault(x['sku'], []).append(x)
+            s = m.setdefault(x['sku'], {'sku': x['sku'], 'name': x['name'], 'rate': None, 'open': 0,
                                         'incoming': 0, 'next_ready': None})
             s['open'] += x['open']
             s['incoming'] += max(0, self.free(i))
-            if s['rate'] is None:
-                s['rate'] = x['rate']
             for l in self.lots:
                 if l['item_id'] == i and (not s['next_ready'] or l['eta'] < s['next_ready']):
                     s['next_ready'] = l['eta']
+        for k, s in m.items():
+            s['rate'] = dms_rate(lines[k])
+            s['orderable'] = s['rate'] is not None
         return list(m.values())

@@ -19,7 +19,7 @@ from sqlalchemy import func, insert, select, update
 
 from . import config, db as T, service as S, views as V
 from .auth import check_pw, current_user, dms_key, hash_pw, need, public, token_for
-from .errors import NotFound, UserError
+from .errors import Conflict, NotFound, UserError
 from .parsing import FORMATS, parse_upload
 
 log = logging.getLogger('luggage')
@@ -52,6 +52,11 @@ async def _user_error(request: Request, exc: UserError):
 @app.exception_handler(NotFound)
 async def _not_found(request: Request, exc: NotFound):
     return JSONResponse(status_code=404, content={'detail': str(exc)})
+
+
+@app.exception_handler(Conflict)
+async def _conflict(request: Request, exc: Conflict):
+    return JSONResponse(status_code=409, content={'detail': str(exc)})
 
 
 def ok(data):
@@ -270,6 +275,10 @@ class Draft(BaseModel):
     qty: int
 
 
+class Rate(BaseModel):
+    rate: float
+
+
 class Start(BaseModel):
     qty: int
     eta: str
@@ -292,6 +301,11 @@ class BookIn(BaseModel):
 @app.post('/api/plan/{item_id}/draft')
 async def set_draft(item_id: int, body: Draft, user=Depends(need('send_plan'))):
     return ok(await S.set_draft(item_id, body.qty, user))
+
+
+@app.post('/api/plan/{item_id}/rate')
+async def set_rate(item_id: int, body: Rate, user=Depends(need('send_plan'))):
+    return ok(await S.set_rate(item_id, body.rate, user))
 
 
 @app.post('/api/plan/send')
@@ -359,6 +373,11 @@ async def release(no: str, user=Depends(need('book'))):
     return ok(await S.release_booking(no, user))
 
 
+@app.post('/api/bookings/{no}/cancel')
+async def cancel_booking(no: str, user=Depends(need('book'))):
+    return ok(await S.cancel_booking(no, user))
+
+
 @app.post('/api/bookings/{no}/dispatch')
 async def dispatch_booking(no: str, body: Qty, user=Depends(need('dispatch'))):
     return ok(await S.dispatch_booking(no, body.qty, user))
@@ -391,7 +410,8 @@ class DmsOrder(BaseModel):
 class DmsBook(BaseModel):
     sku: str
     qty: int
-    distributor: str = Field(min_length=1, max_length=120)
+    distributor: str = Field(min_length=1, max_length=80)
+    ref: Optional[str] = Field(default=None, max_length=120)  # the DMS booking id: makes retries safe
 
 
 @app.get('/api/dms/stock')
@@ -417,7 +437,12 @@ async def dms_orders(distributor: str, _=Depends(dms_key)):
 
 @app.post('/api/dms/bookings')
 async def dms_book(body: DmsBook, _=Depends(dms_key)):
-    return ok(await S.dms_book(body.sku, body.qty, body.distributor))
+    return ok(await S.dms_book(body.sku, body.qty, body.distributor, body.ref))
+
+
+@app.post('/api/dms/bookings/{no}/cancel')
+async def dms_cancel_booking(no: str, distributor: str, _=Depends(dms_key)):
+    return ok(await S.dms_cancel_booking(no, distributor))
 
 
 @app.get('/api/dms/bookings')
