@@ -4,7 +4,8 @@ from sqlalchemy import select
 
 from . import db as T
 from .db import get_meta, read, rows as fetch
-from .engine import STAGES
+from .config import HOME
+from .engine import STAGES, to_return
 from .service import cycle as _cycle, expire_holds, settings as _settings, snapshot as _snapshot
 
 
@@ -38,7 +39,7 @@ def item_row(s, i):
     return {'id': _id(i), 'priority': x['priority'], 'plant': x['plant'], 'sku': x['sku'], 'name': x['name'],
             'channel': x['channel'], 'po': x['po'], 'rate': x['rate'], 'plan': x['plan'], 'draft': x['draft'],
             'ordered': x['ordered'], 'produced': x['released'], 'in_process': s.work(i),
-            'packed': s.work(i, lambda st: st == 3), 'to_start': max(0, s.left(i)), 'can_make': s.can(i),
+            'packed': s.work(i, lambda st: st == 3), 'returning': s.returning(i), 'to_start': max(0, s.left(i)), 'can_make': s.can(i),
             'limited_by': s.limited_by(i), 'open': x['open'], 'reserved': x['reserved'], 'held': s.held(i),
             'free_incoming': max(0, s.free(i)), 'to_ship': s.to_ship(i), 'dispatched': s.shipped(i),
             'started': x['plan'] - s.left(i), 'carried': x['carried']}
@@ -107,6 +108,7 @@ async def lots():
             continue
         out.append({'no': l['no'], 'item_id': _id(l['item_id']), 'sku': x['sku'], 'name': x['name'], 'plant': l['plant'],
                     'qty': l['qty'], 'stage': l['stage'], 'stage_name': STAGES[l['stage']], 'eta': l['eta'],
+                    'to_return': to_return(l), 'ready': l['qty'] - to_return(l) if l['stage'] == 3 else 0,
                     'goes_to': x['po'] or 'DMS open pool', 'owner': (x['channel'] + ' · ' + x['po']) if x['po'] else 'Open pool'})
     return {'stages': STAGES, 'rows': out}
 
@@ -116,7 +118,8 @@ async def finished_goods():
     rows = [item_row(s, i) for i in s.order]
     return {'kpis': {'open': sum(r['open'] for r in rows), 'held': sum(r['held'] for r in rows),
                      'reserved': sum(r['reserved'] for r in rows), 'to_ship': sum(r['to_ship'] for r in rows),
-                     'packed': sum(r['packed'] for r in rows)}, 'items': rows}
+                     'packed': sum(r['packed'] - r['returning'] for r in rows),
+                     'returning': sum(r['returning'] for r in rows)}, 'items': rows}
 
 
 async def bookings():
@@ -126,7 +129,7 @@ async def bookings():
     out = []
     for b in bs:
         x = s.items.get(b['item_id'], {})
-        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'plant': x.get('plant'), 'sku': b['sku'], 'name': x.get('name') or b['name'] or '',
+        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'sku': b['sku'], 'name': x.get('name') or b['name'] or '',
                     'customer': b['customer'], 'source': b['source'], 'type': b['type'], 'qty': b['qty'],
                     'allocated': b['allocated'], 'sent': b.get('sent', 0), 'state': b['state'],
                     'expires_at': b.get('expires_at'), 'created_at': b['created_at'], 'distributor': b.get('distributor')})
@@ -136,9 +139,7 @@ async def bookings():
 async def orders():
     async with read() as c:
         rs = await fetch(c, select(T.orders).order_by(T.orders.c.id.desc()))
-        plant = {x['id']: x['plant'] for x in await fetch(c, select(T.items.c.id, T.items.c.plant))}
-    return {'rows': [{**{k: v for k, v in o.items() if k not in ('id', 'lines', 'ref')},
-                      'plants': sorted({plant[l['item_id']] for l in o['lines'] if l['item_id'] in plant})} for o in rs]}
+    return {'rows': [{k: v for k, v in o.items() if k not in ('id', 'lines', 'ref')} for o in rs]}
 
 
 async def dms_stock():
@@ -191,10 +192,14 @@ async def dashboard():
     if late:
         alerts.append({'level': 'bad', 'title': f'{len(late)} batch{"es" if len(late) > 1 else ""} overdue',
                        'detail': ', '.join(l['no'] for l in late[:5]), 'go': '/production/wip'})
-    packed = [l for l in s.lots if l['stage'] == 3]
+    back = [l for l in s.lots if to_return(l)]
+    if back:
+        alerts.append({'level': 'warn', 'title': f'{sum(to_return(l) for l in back)} finished packs still at {" and ".join(sorted({l["plant"] for l in back}))}',
+                       'detail': f'Receive them at {HOME} to put them on sale: ' + ', '.join(l['no'] for l in back[:5]), 'go': '/warehouse/inward'})
+    packed = [l for l in s.lots if l['stage'] == 3 and l['qty'] > to_return(l)]
     if packed:
         alerts.append({'level': 'warn', 'title': f'{len(packed)} packed batch{"es" if len(packed) > 1 else ""} waiting for barcode',
-                       'detail': f'{sum(l["qty"] for l in packed)} packs', 'go': '/production/release'})
+                       'detail': f'{sum(l["qty"] - to_return(l) for l in packed)} packs', 'go': '/production/release'})
     st = await settings()
     if not st['sync_on']:
         alerts.append({'level': 'bad', 'title': 'DMS sync is paused', 'detail': 'Distributors cannot order or book luggage', 'go': '/admin/settings'})

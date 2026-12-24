@@ -2,13 +2,15 @@
 
 Terms
   item      one plan line group: plant + FG + channel + PO
-  lot       a production batch of an item (stage 0..3; 3 = packed, waiting for barcode)
+  lot       a production batch of an item (stage 0..3; 3 = packed, waiting for barcode;
+            a job worker's packs must first be received back)
   released  packs barcoded and released from production
   open      released packs on sale to distributors (open pool lines only)
   reserved  released packs held for the line's customer PO
 """
 import math
 
+from .config import JOB_WORKERS
 from .errors import UserError
 from .parsing import norm
 
@@ -114,6 +116,11 @@ def coverage_at_import(plan_rows, boms, stock):
     return {'planned': sum(r['q'] for r in plan_rows), 'buildable': made}
 
 
+def to_return(lot):
+    """Packed at the job worker and not back yet: these cannot be barcoded or sold."""
+    return lot['qty'] - lot['received'] if lot['stage'] == 3 and lot['plant'] in JOB_WORKERS else 0
+
+
 class Snapshot:
     """Everything needed to answer 'where do we stand', loaded once per request."""
 
@@ -126,6 +133,9 @@ class Snapshot:
     # --- packs
     def work(self, i, stage=None):
         return sum(l['qty'] for l in self.lots if l['item_id'] == i and (stage is None or stage(l['stage'])))
+
+    def returning(self, i):
+        return sum(to_return(l) for l in self.lots if l['item_id'] == i)
 
     def left(self, i):
         x = self.items[i]

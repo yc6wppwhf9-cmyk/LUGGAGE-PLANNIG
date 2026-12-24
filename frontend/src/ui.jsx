@@ -4,6 +4,8 @@ import { api } from './api'
 // ------------------------------------------------------------------ formatting
 
 const nf = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 })
+/** Finished goods are barcoded, stored and dispatched here; Cosmus is a job worker and sends its packs back. */
+export const HOME = 'B15'
 export const fmt = (n) => (n === null || n === undefined || n === '' ? '—' : nf.format(Number(n)))
 export const money = (n) => (n === null || n === undefined ? '—' : '₹' + new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(n))
 export const pct = (a, b) => (b ? Math.min(100, Math.round((a / b) * 100)) : 0)

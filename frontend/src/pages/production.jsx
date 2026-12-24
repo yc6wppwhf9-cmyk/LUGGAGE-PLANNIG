@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api } from '../api'
 import { useAuth } from '../auth'
-import { Chips, Empty, Fg, Head, Kpis, Loading, Panel, Pill, Search, contains, day, fmt, today, useData, useUi } from '../ui'
+import { Chips, Empty, Fg, HOME, Head, Kpis, Loading, Panel, Pill, Search, contains, day, fmt, today, useData, useUi } from '../ui'
 
 // ------------------------------------------------------------------ start batches
 
@@ -40,7 +40,7 @@ export function Start() {
             { label: 'Still to start', value: fmt(sum('to_start')), hi: true },
             { label: 'Material allows now', value: fmt(canNow), sub: 'each line on its own' },
             { label: 'In process', value: fmt(sum('in_process') - sum('packed')) },
-            { label: 'Packed', value: fmt(sum('packed')), sub: 'waiting for barcode' },
+            { label: 'Packed', value: fmt(sum('packed')), sub: 'not yet barcoded' },
             { label: 'Produced', value: fmt(sum('produced')) },
           ]} />
           <Panel title="Plan lines" acts={<><Chips value={show} options={['To start', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}
@@ -85,7 +85,7 @@ export function Wip() {
       const late = rows.filter((l) => l.stage < 3 && l.eta < now)
       return (
         <>
-          <Head title="Work in progress" text="Move each batch on as it finishes a stage. Packed batches go to Barcode & release.">
+          <Head title="Work in progress" text="Move each batch on as it finishes a stage. Packed B15 batches go to Barcode & release; Cosmus batches are received back at B15 first.">
             <Chips value={plant} options={['All', 'B15', 'Cosmus']} onChange={setPlant} />
           </Head>
           <Kpis items={[
@@ -128,19 +128,21 @@ export function Release() {
   return (
     <Loading state={state}>{(d) => {
       const rows = d.rows.filter((l) => l.stage === 3)
+      const ready = rows.reduce((a, l) => a + l.ready, 0)
       return (
         <>
           <Head title="Barcode & release" text="Barcoded packs become finished goods. PO lines are reserved for their customer; open-pool packs fill waiting DMS bookings first, then go on sale on the DMS." />
-          <Kpis items={[{ label: 'Packed batches', value: fmt(rows.length), hi: true }, { label: 'Packs to barcode', value: fmt(rows.reduce((a, l) => a + l.qty, 0)) }]} />
+          <Kpis items={[{ label: 'Packed batches', value: fmt(rows.length), hi: true }, { label: 'Packs to barcode', value: fmt(ready) },
+            { label: 'Still at Cosmus', value: fmt(rows.reduce((a, l) => a + l.to_return, 0)), sub: 'the warehouse receives them in Material inward' }]} />
           <Panel title="Packed, waiting for barcode">
             {rows.length ? (
               <div className="scroll"><table>
-                <thead><tr><th>Batch</th><th>Plant</th><th>FG INV</th><th className="n">Packs</th><th>Goes to</th><th /></tr></thead>
+                <thead><tr><th>Batch</th><th>Made at</th><th>FG INV</th><th className="n">Ready to barcode</th><th>Goes to</th><th /></tr></thead>
                 <tbody>{rows.map((l) => (
-                  <tr key={l.no}><td>{l.no}</td><td>{l.plant}</td><td><Fg sku={l.sku} name={l.name} /></td><td className="n">{fmt(l.qty)}</td><td>{l.owner}</td>
-                    <td><div className="row-acts">{can('produce', l.plant) && <button onClick={async () => {
-                      const v = await ask({ title: `Barcode ${l.no}`, text: `${l.name} · ${fmt(l.qty)} packs packed. Release part of it if only some are barcoded.`,
-                        fields: [{ name: 'qty', label: 'Packs barcoded', type: 'number', value: l.qty, min: 1, max: l.qty, step: 1 }], ok: 'Release' })
+                  <tr key={l.no}><td>{l.no}</td><td>{l.plant}</td><td><Fg sku={l.sku} name={l.name} /></td><td className="n">{fmt(l.ready)}{l.to_return > 0 && <small>{fmt(l.to_return)} still at {l.plant}</small>}</td><td>{l.owner}</td>
+                    <td><div className="row-acts">{can('produce', HOME) && l.ready > 0 && <button onClick={async () => {
+                      const v = await ask({ title: `Barcode ${l.no}`, text: `${l.name} · ${fmt(l.ready)} packs ready. Release part of it if only some are barcoded.`,
+                        fields: [{ name: 'qty', label: 'Packs barcoded', type: 'number', value: l.ready, min: 1, max: l.ready, step: 1 }], ok: 'Release' })
                       if (v) run(() => api.post(`/lots/${l.no}/barcode`, v))
                     }}>Barcode</button>}</div></td></tr>
                 ))}</tbody>

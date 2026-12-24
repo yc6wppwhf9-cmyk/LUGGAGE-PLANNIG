@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api, templateUrl } from '../api'
 import { useAuth } from '../auth'
-import { Chips, Empty, Fg, Head, Kpis, Loading, Panel, Pill, Search, Upload, contains, fmt, useData, useUi, when } from '../ui'
+import { Chips, Empty, Fg, HOME, Head, Kpis, Loading, Panel, Pill, Search, Upload, contains, fmt, useData, useUi, when } from '../ui'
 
 // ------------------------------------------------------------------ plant stock
 
@@ -63,6 +63,35 @@ export function Stock() {
 
 // ------------------------------------------------------------------ material inward
 
+function Returns() {
+  const state = useData('/lots')
+  const { can } = useAuth()
+  const { run, ask } = useUi()
+  const rows = (state.data?.rows || []).filter((l) => l.to_return > 0)
+  if (!rows.length) return null
+
+  async function receive(l) {
+    const v = await ask({
+      title: `Receive ${l.no} from ${l.plant}`, text: `${l.name} · ${fmt(l.to_return)} packs still at ${l.plant}. Enter only what reached ${HOME}; the rest stays listed.`,
+      fields: [{ name: 'qty', label: 'Packs received', type: 'number', value: l.to_return, min: 1, max: l.to_return, step: 1 }], ok: 'Receive',
+    })
+    if (v) run(() => api.post(`/lots/${l.no}/return`, v))
+  }
+
+  return (
+    <Panel title="Finished packs coming back" note={`Packs go on sale only after they are received at ${HOME} and barcoded.`}>
+      <div className="scroll"><table>
+        <thead><tr><th>Batch</th><th>From</th><th>FG INV</th><th>Goes to</th><th className="n">Still there</th><th className="n">Received, not barcoded</th><th /></tr></thead>
+        <tbody>{rows.map((l) => (
+          <tr key={l.no}><td>{l.no}</td><td>{l.plant}</td><td><Fg sku={l.sku} name={l.name} /></td><td>{l.owner}</td>
+            <td className="n"><b>{fmt(l.to_return)}</b></td><td className="n">{fmt(l.ready)}</td>
+            <td><div className="row-acts">{can('move_material', HOME) && <button onClick={() => receive(l)}>Receive</button>}</div></td></tr>
+        ))}</tbody>
+      </table></div>
+    </Panel>
+  )
+}
+
 export function Inward() {
   const state = useData('/requests')
   const { can } = useAuth()
@@ -85,14 +114,15 @@ export function Inward() {
         && contains(q, r.no, r.name, r.plant))
       return (
         <>
-          <Head title="Material inward" text="Requests from Planning: ship them from the central store, then receive them at the plant." />
+          <Head title="Material inward" text="Material for each plant, and finished packs coming back from Cosmus." />
           <Kpis items={[
             { label: 'To ship', value: fmt(by('Requested').length), hi: true },
             { label: 'In transit', value: fmt(by('In transit').length) },
             { label: 'Received', value: fmt(by('Received').length) },
             { label: 'Cancelled', value: fmt(by('Cancelled').length) },
           ]} />
-          <Panel title="Requests" acts={<><Chips value={show} options={['Open', 'Received', 'Cancelled', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}>
+          <Returns />
+          <Panel title="Material requests" note="Ship requests from the central store, then receive them at the plant." acts={<><Chips value={show} options={['Open', 'Received', 'Cancelled', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}>
             {rows.length ? (
               <div className="scroll"><table>
                 <thead><tr><th>No.</th><th>Plant</th><th>Component</th><th className="n">Qty</th><th>Raised</th><th>Status</th><th /></tr></thead>
@@ -133,17 +163,18 @@ export function Finished() {
             { label: 'Held / booked', value: fmt(d.kpis.held) },
             { label: 'Reserved for POs', value: fmt(d.kpis.reserved) },
             { label: 'Packed for DMS orders', value: fmt(d.kpis.to_ship) },
-            { label: 'Packed, awaiting barcode', value: fmt(d.kpis.packed) },
+            { label: 'Awaiting barcode', value: fmt(d.kpis.packed) },
+            { label: 'Still at Cosmus', value: fmt(d.kpis.returning), sub: 'packed, not received back' },
           ]} />
           <Panel title="By FG" acts={<Search value={q} onChange={setQ} />}>
             {rows.length ? (
               <div className="scroll"><table>
-                <thead><tr><th>Plant</th><th>FG INV</th><th>Owner</th><th className="n">Open</th><th className="n">Held</th><th className="n">Reserved</th>
-                  <th className="n">DMS orders</th><th className="n">Awaiting barcode</th><th className="n">Dispatched</th></tr></thead>
+                <thead><tr><th>Made at</th><th>FG INV</th><th>Owner</th><th className="n">Open</th><th className="n">Held</th><th className="n">Reserved</th>
+                  <th className="n">DMS orders</th><th className="n">Awaiting barcode</th><th className="n">Still at Cosmus</th><th className="n">Dispatched</th></tr></thead>
                 <tbody>{rows.map((x) => (
                   <tr key={x.id}><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td><td>{x.po ? `${x.channel} · ${x.po}` : 'Open pool'}</td>
                     <td className="n">{fmt(x.open)}</td><td className="n">{fmt(x.held)}</td><td className="n">{fmt(x.reserved)}</td>
-                    <td className="n">{fmt(x.to_ship)}</td><td className="n">{fmt(x.packed)}</td><td className="n">{fmt(x.dispatched)}</td></tr>
+                    <td className="n">{fmt(x.to_ship)}</td><td className="n">{fmt(x.packed - x.returning)}</td><td className="n">{fmt(x.returning)}</td><td className="n">{fmt(x.dispatched)}</td></tr>
                 ))}</tbody>
               </table></div>
             ) : <Empty>No finished goods yet.</Empty>}
@@ -184,10 +215,10 @@ export function Dispatch() {
       <Panel title="Distributor orders (DMS)">
         {orders.length ? (
           <div className="scroll"><table>
-            <thead><tr><th>Order</th><th>Plant</th><th>Distributor</th><th>FG INV</th><th className="n">Packs</th><th>Placed</th><th /></tr></thead>
+            <thead><tr><th>Order</th><th>Distributor</th><th>FG INV</th><th className="n">Packs</th><th>Placed</th><th /></tr></thead>
             <tbody>{orders.map((o) => (
-              <tr key={o.no}><td>{o.no}</td><td>{o.plants.join(' + ')}</td><td>{o.distributor}</td><td><Fg sku={o.sku} name={o.name} /></td><td className="n">{fmt(o.qty)}</td><td>{when(o.placed_at)}</td>
-                <td><div className="row-acts">{can('dispatch', ...o.plants) && <button onClick={async () => {
+              <tr key={o.no}><td>{o.no}</td><td>{o.distributor}</td><td><Fg sku={o.sku} name={o.name} /></td><td className="n">{fmt(o.qty)}</td><td>{when(o.placed_at)}</td>
+                <td><div className="row-acts">{can('dispatch', HOME) && <button onClick={async () => {
                   if (await ask({ title: `Dispatch ${o.no}?`, text: `${fmt(o.qty)} packs of ${o.name} to ${o.distributor}.`, ok: 'Dispatch' }))
                     run(() => api.post(`/orders/${o.no}/ship`))
                 }}>Dispatch</button>}</div></td></tr>
@@ -198,11 +229,11 @@ export function Dispatch() {
       <Panel title="Customer POs">
         {pos.length ? (
           <div className="scroll"><table>
-            <thead><tr><th>PO</th><th>Plant</th><th>FG INV</th><th className="n">Ready</th><th className="n">Dispatched</th><th className="n">Plan</th><th /></tr></thead>
+            <thead><tr><th>PO</th><th>FG INV</th><th className="n">Ready</th><th className="n">Dispatched</th><th className="n">Plan</th><th /></tr></thead>
             <tbody>{pos.map((x) => (
-              <tr key={x.id}><td>{x.po}<small>{x.channel}</small></td><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td><td className="n">{fmt(x.reserved)}</td>
+              <tr key={x.id}><td>{x.po}<small>{x.channel}</small></td><td><Fg sku={x.sku} name={x.name} /></td><td className="n">{fmt(x.reserved)}</td>
                 <td className="n">{fmt(x.dispatched)}</td><td className="n">{fmt(x.plan)}</td>
-                <td><div className="row-acts">{can('dispatch', x.plant) && <button onClick={() => qty(`Dispatch against ${x.po}`, `${x.name} · ${fmt(x.reserved)} packs ready.`, x.reserved, `/plan/${x.id}/dispatch`)}>Dispatch</button>}</div></td></tr>
+                <td><div className="row-acts">{can('dispatch', HOME) && <button onClick={() => qty(`Dispatch against ${x.po}`, `${x.name} · ${fmt(x.reserved)} packs ready.`, x.reserved, `/plan/${x.id}/dispatch`)}>Dispatch</button>}</div></td></tr>
             ))}</tbody>
           </table></div>
         ) : <Empty>No PO stock waiting.</Empty>}
@@ -210,11 +241,11 @@ export function Dispatch() {
       <Panel title="Customer bookings" note="Holds must be confirmed as bookings by Sales before they can be dispatched.">
         {books.length ? (
           <div className="scroll"><table>
-            <thead><tr><th>Booking</th><th>Plant</th><th>Customer</th><th>FG INV</th><th className="n">Ready</th><th className="n">Sent</th><th className="n">Booked</th><th>Type</th><th /></tr></thead>
+            <thead><tr><th>Booking</th><th>Customer</th><th>FG INV</th><th className="n">Ready</th><th className="n">Sent</th><th className="n">Booked</th><th>Type</th><th /></tr></thead>
             <tbody>{books.map((b) => (
-              <tr key={b.no}><td>{b.no}</td><td>{b.plant}</td><td>{b.customer}</td><td><Fg sku={b.sku} name={b.name} /></td><td className="n">{fmt(b.allocated)}</td>
+              <tr key={b.no}><td>{b.no}</td><td>{b.customer}</td><td><Fg sku={b.sku} name={b.name} /></td><td className="n">{fmt(b.allocated)}</td>
                 <td className="n">{fmt(b.sent)}</td><td className="n">{fmt(b.qty)}</td><td><Pill>{b.type}</Pill></td>
-                <td><div className="row-acts">{can('dispatch', b.plant) && ready(b) && <button onClick={() => qty(`Dispatch ${b.no}`, `${b.name} for ${b.customer}.`, b.allocated, `/bookings/${b.no}/dispatch`)}>Dispatch</button>}</div></td></tr>
+                <td><div className="row-acts">{can('dispatch', HOME) && ready(b) && <button onClick={() => qty(`Dispatch ${b.no}`, `${b.name} for ${b.customer}.`, b.allocated, `/bookings/${b.no}/dispatch`)}>Dispatch</button>}</div></td></tr>
             ))}</tbody>
           </table></div>
         ) : <Empty>No booked stock waiting.</Empty>}

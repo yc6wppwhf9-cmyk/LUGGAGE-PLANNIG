@@ -5,8 +5,9 @@ from datetime import timedelta
 from sqlalchemy import delete, func, insert, select, update
 
 from . import db as T
+from .config import HOME, JOB_WORKERS
 from .db import get_meta, log as _log, next_no, one, rows, set_meta, tx
-from .engine import STAGES, Snapshot, coverage_at_import, dms_rate, explode, group_plan, rnd
+from .engine import STAGES, Snapshot, coverage_at_import, dms_rate, explode, group_plan, rnd, to_return
 from .errors import Conflict, Forbidden, NotFound, UserError
 from .parsing import norm
 
@@ -21,13 +22,11 @@ def check(ok, msg):
         raise UserError(msg)
 
 
-def at_plant(user, *plants):
+def at_plant(user, plant):
     """Warehouse and Production people set to one plant change only that plant. Planning and Sales work
-    across both: one plan file and one open pool cover the two plants."""
-    if user['role'] in ('warehouse', 'production') and user['plant'] != 'Both':
-        other = [p for p in plants if p != user['plant']]
-        if other:
-            raise Forbidden(f'You work at {user["plant"]}; this is {" and ".join(sorted(set(other)))} stock.')
+    across both: one plan file and one open pool cover the two plants. Finished goods are all at HOME."""
+    if user['role'] in ('warehouse', 'production') and user['plant'] not in ('Both', plant):
+        raise Forbidden(f'You work at {user["plant"]}; this is {plant} stock.')
 
 
 def whole(q, hi, lo=1, what='Quantity'):
@@ -449,6 +448,23 @@ async def move_lot(no, user):
         return {'message': f'{no} moved to {STAGES[l["stage"] + 1]}'}
 
 
+async def return_lot(no, qty, user):
+    """Packs back from the job worker. Only these can be barcoded and go on sale."""
+    async with tx() as c:
+        l = await _lot(c, no)
+        at_plant(user, HOME)
+        check(l['plant'] in JOB_WORKERS, f'This batch was made at {l["plant"]}: there is nothing to receive back.')
+        check(l['stage'] == 3, 'Only packed batches can be received back.')
+        q = whole(qty, to_return(l), 1, 'Packs received')
+        await c.execute(update(T.lots).where(T.lots.c.id == l['id']).values(received=l['received'] + q))
+        msg = f'{q} packs of {no} received at {HOME} from {l["plant"]}'
+        still = to_return(l) - q
+        if still:
+            msg += f' · {still} still there'
+        await log(c, user, msg)
+        return {'message': msg}
+
+
 async def _allocate(c, item_id, q):
     """Released open-pool packs fill waiting incoming bookings first (oldest first); the rest go on sale."""
     bs = await rows(c, select(T.bookings).where(T.bookings.c.item_id == item_id, T.bookings.c.state == 'Active',
@@ -467,14 +483,17 @@ async def _allocate(c, item_id, q):
 async def barcode_lot(no, qty, user):
     async with tx() as c:
         l = await _lot(c, no)
-        at_plant(user, l['plant'])
+        at_plant(user, HOME)
         check(l['stage'] == 3, 'Only packed batches can be barcoded.')
-        q = whole(qty, l['qty'], 1, 'Packs to barcode')
+        ready = l['qty'] - to_return(l)
+        check(ready, f'Receive these packs back from {l["plant"]} first.')
+        q = whole(qty, ready, 1, 'Packs to barcode')
         x = await _item(c, l['item_id'])
         if q == l['qty']:
             await c.execute(delete(T.lots).where(T.lots.c.id == l['id']))
         else:
-            await c.execute(update(T.lots).where(T.lots.c.id == l['id']).values(qty=l['qty'] - q))
+            await c.execute(update(T.lots).where(T.lots.c.id == l['id']).values(
+                qty=l['qty'] - q, received=max(0, l['received'] - q)))
         vals = {'released': T.items.c.released + q}
         if x['po']:
             vals['reserved'] = T.items.c.reserved + q
@@ -584,7 +603,7 @@ async def expire_holds():
 async def dispatch_po(item_id, qty, user):
     async with tx() as c:
         x = await _item(c, item_id)
-        at_plant(user, x['plant'])
+        at_plant(user, HOME)
         check(x['po'] and x['reserved'] > 0, 'Nothing reserved to dispatch on this PO.')
         q = whole(qty, x['reserved'], 1, 'Packs to dispatch')
         await c.execute(update(T.items).where(T.items.c.id == x['id']).values(reserved=x['reserved'] - q, dispatched=x['dispatched'] + q))
@@ -597,7 +616,7 @@ async def dispatch_booking(no, qty, user):
         b = await _booking(c, no)
         check(b['state'] == 'Active' and b['type'] == 'Booking' and b['allocated'] > 0,
               'Nothing allocated to dispatch on this booking. Holds must be confirmed first.')
-        at_plant(user, (await _item(c, b['item_id']))['plant'])
+        at_plant(user, HOME)
         q = whole(qty, b['allocated'], 1, 'Packs to dispatch')
         sent = b['sent'] + q
         await c.execute(update(T.bookings).where(T.bookings.c.id == b['id']).values(
@@ -610,9 +629,7 @@ async def ship_order(no, user):
     async with tx() as c:
         o = await one(c, select(T.orders).where(T.orders.c.no == no))
         check(o and o['status'] == 'Processing', 'Order already dispatched or cancelled.')
-        # an order filled from both plants ships as one, so it needs someone who covers both
-        ids = [l['item_id'] for l in o['lines']]
-        at_plant(user, *[x['plant'] for x in await rows(c, select(T.items.c.plant).where(T.items.c.id.in_(ids)))])
+        at_plant(user, HOME)
         await c.execute(update(T.orders).where(T.orders.c.id == o['id']).values(status='Dispatched', dispatched_at=T.now()))
         await log(c, user, f'DMS order {no} dispatched to {o["distributor"]}')
         return {'message': f'DMS order {no} dispatched'}

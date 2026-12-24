@@ -61,7 +61,7 @@ export function Inputs() {
                     </div>
                     {info ? <small>✓ {info.file} · {fmt(info.rows)} rows · {when(info.at)} by {info.by}</small> : <small>Not loaded yet</small>}
                     <div className="acts">
-                      {can(inp.can, ...(inp.plant ? [inp.plant] : [])) && (
+                      {can(inp.can, inp.plant) && (
                         <Upload label={busy === inp.key ? 'Reading…' : info ? 'Replace' : 'Upload'} disabled={locked || !!busy}
                           onFile={(f) => send(inp, f)} />
                       )}

@@ -355,6 +355,11 @@ async def move(no: str, user=Depends(need('produce'))):
     return ok(await S.move_lot(no, user))
 
 
+@app.post('/api/lots/{no}/return')
+async def return_lot(no: str, body: Qty, user=Depends(need('move_material'))):
+    return ok(await S.return_lot(no, body.qty, user))
+
+
 @app.post('/api/lots/{no}/barcode')
 async def barcode(no: str, body: Qty, user=Depends(need('produce'))):
     return ok(await S.barcode_lot(no, body.qty, user))

@@ -40,24 +40,28 @@ async def test_one_plant_people_change_only_their_plant(api):
     await refused('production', f'/api/plan/{cos["id"]}/start', qty=1, eta='2026-12-30')
     await set_plant('production', 'Cosmus')
     lot = await make(api, cos, 6, 0)
-    await make(api, po, 4)
+    lot2 = await make(api, po, 4, 0)
+    r = await api.call('production', 'POST', f'/api/lots/{lot}/barcode', json={'qty': 6})
+    assert r.status_code == 403 and 'You work at Cosmus' in r.text                # packs are barcoded at B15
     await set_plant('production', 'B15')
-    await refused('production', f'/api/lots/{lot}/barcode', qty=6)
     await refused('production', f'/api/lots/{lot}/move')
     await make(api, await line(api, 'INV1', plant='B15'), 6)
     bk = (await prebook(api, qty=1)).json()['bookings'][0]
-    await set_plant('production', 'Both')
+    await api.ok('warehouse', 'POST', f'/api/lots/{lot}/return', json={'qty': 6})
     await api.ok('production', 'POST', f'/api/lots/{lot}/barcode', json={'qty': 6})
+    no = (await order(api, qty=8)).json()['no']                                  # packs made at both plants
 
-    await refused('warehouse', f'/api/plan/{po["id"]}/dispatch', qty=1)
-    await refused('warehouse', f'/api/bookings/{bk}/dispatch', qty=1)
-    own, both = [(await order(api, qty=q)).json()['no'] for q in (5, 6)]       # the second needs packs from both plants
-    rows = {o['no']: o['plants'] for o in (await api.ok('viewer', 'GET', '/api/orders'))['rows']}
-    assert rows == {own: ['B15'], both: ['B15', 'Cosmus']}
-    await api.ok('warehouse', 'POST', f'/api/orders/{own}/ship')
-    await refused('warehouse', f'/api/orders/{both}/ship')
-    await set_plant('warehouse', 'Both')
-    await api.ok('warehouse', 'POST', f'/api/orders/{both}/ship')
+    # everything finished is at B15, so B15 people dispatch it and Cosmus people do not
+    out = [(f'/api/plan/{po["id"]}/dispatch', {'qty': 1}), (f'/api/bookings/{bk}/dispatch', {'qty': 1}), (f'/api/orders/{no}/ship', {})]
+    await set_plant('warehouse', 'Cosmus')
+    for url, body in out + [(f'/api/lots/{lot2}/return', {'qty': 1})]:
+        r = await api.call('warehouse', 'POST', url, json=body)
+        assert r.status_code == 403 and 'You work at Cosmus' in r.text, (url, r.text)
+    await set_plant('warehouse', 'B15')
+    await api.ok('warehouse', 'POST', f'/api/lots/{lot2}/return', json={'qty': 4})
+    await api.ok('production', 'POST', f'/api/lots/{lot2}/barcode', json={'qty': 4})
+    for url, body in out:
+        await api.ok('warehouse', 'POST', url, json=body)
 
 
 async def test_sign_in_limit(api):

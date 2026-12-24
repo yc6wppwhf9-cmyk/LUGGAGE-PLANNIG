@@ -175,7 +175,7 @@ async def test_existing_database_is_upgraded(api):
     """A database made before these columns existed gets them on start-up, and keeps its rows."""
     await load_month(api)
     async with T.engine.begin() as c:
-        for q in ('ALTER TABLE items DROP COLUMN carried', 'ALTER TABLE bookings DROP COLUMN name',
+        for q in ('ALTER TABLE lots DROP COLUMN received', 'ALTER TABLE items DROP COLUMN carried', 'ALTER TABLE bookings DROP COLUMN name',
                   'ALTER TABLE bookings DROP COLUMN ref', 'ALTER TABLE bookings ALTER COLUMN item_id SET NOT NULL'):
             await c.execute(text(q))
     await T.create_tables()

@@ -59,7 +59,7 @@ The first start creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. That on
 | viewer | look only |
 | admin | everything, plus team, settings and opening a new month |
 
-Warehouse and Production people can be set to one plant (**Admin → Team → Plant**). They then see both plants but change only their own: stock counts, material, batches and dispatch. Set people who ship from the central store, or ship DMS orders filled from both plants, to **Both**. Planning, Sales and Admin always work across both.
+Warehouse and Production people can be set to one plant (**Admin → Team → Plant**). They then see both plants but change only their own: stock counts, material and batches. Barcoding and dispatch happen at B15. Set people who record both B15 and Cosmus, or ship from the central store, to **Both**. Planning, Sales and Admin always work across both.
 
 After 10 wrong passwords for an email, sign-in for it pauses for up to 15 minutes. An admin can end that at once by setting a new password.
 
@@ -97,6 +97,13 @@ Plan details:
 - A line with a PO is reserved for that customer.
 
 Stock details: before the month starts, a stock file is the plant's opening stock. After that it is a stock count that sets on-hand.
+
+### Cosmus (job worker)
+
+Cosmus makes packs for us; our own people record its stock and batches. When a Cosmus batch is packed, its packs still have to come back:
+
+1. **Warehouse → Material inward → Finished packs coming back**: receive what reached B15. Part of a batch is fine; the rest stays listed as still at Cosmus.
+2. **Production → Barcode & release**: barcode the received packs. Only then do they fill bookings or go on sale on the DMS. Until then the DMS shows them as arriving soon.
 
 ### Opening a new month
 

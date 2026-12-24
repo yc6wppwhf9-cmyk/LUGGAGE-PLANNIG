@@ -14,9 +14,9 @@ export function AuthProvider({ children }) {
 
   const value = {
     user,
-    // can(action) or can(action, ...plants): warehouse and production people may be limited to one plant
-    can: (action, ...plants) => !!user && (user.role === 'admin' || (user.can.includes(action)
-      && (user.plant === 'Both' || !['warehouse', 'production'].includes(user.role) || plants.every((p) => p === user.plant)))),
+    // can(action) or can(action, plant): warehouse and production people may be limited to one plant
+    can: (action, plant) => !!user && (user.role === 'admin' || (user.can.includes(action)
+      && (!plant || user.plant === 'Both' || !['warehouse', 'production'].includes(user.role) || plant === user.plant))),
     async login(email, password) {
       const r = await api.post('/auth/login', { email, password })
       token.set(r.token)

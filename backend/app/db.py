@@ -73,7 +73,9 @@ lots = Table('lots', md,
              Column('id', Integer, primary_key=True), Column('no', String(20), nullable=False, unique=True),
              Column('item_id', Integer, ForeignKey('items.id', ondelete='CASCADE'), nullable=False, index=True),
              Column('qty', Integer, nullable=False), Column('stage', Integer, nullable=False, server_default='0'),
-             Column('eta', String(10), nullable=False), Column('plant', String(20)), Column('started_at', TS))
+             Column('eta', String(10), nullable=False), Column('plant', String(20)), Column('started_at', TS),
+             # job-work batches: packs back from the job worker and not yet barcoded
+             Column('received', Integer, nullable=False, server_default='0'))
 
 requests = Table('requests', md,
                  Column('id', Integer, primary_key=True), Column('no', String(20), nullable=False, unique=True),
@@ -103,6 +105,7 @@ activity = Table('activity', md,
 
 # Changes to tables that may already exist (create_all only adds missing tables). Safe to repeat.
 UPGRADES = [
+    'ALTER TABLE lots ADD COLUMN IF NOT EXISTS received INTEGER DEFAULT 0 NOT NULL',
     'ALTER TABLE items ADD COLUMN IF NOT EXISTS carried BOOLEAN DEFAULT false NOT NULL',
     'ALTER TABLE bookings ALTER COLUMN item_id DROP NOT NULL',
     'ALTER TABLE bookings ADD COLUMN IF NOT EXISTS name VARCHAR(200)',

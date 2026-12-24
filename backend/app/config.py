@@ -33,6 +33,8 @@ ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '')
 ADMIN_NAME = os.environ.get('ADMIN_NAME', 'Admin')
 
 PLANTS = ['B15', 'Cosmus']
+HOME = 'B15'             # finished goods are barcoded, stored and dispatched here
+JOB_WORKERS = {'Cosmus'}  # outside makers: their packs must come back to HOME before release
 ROLES = ['admin', 'planning', 'warehouse', 'production', 'sales', 'viewer']
 MAX_UPLOAD_MB = int(os.environ.get('MAX_UPLOAD_MB', '15'))
 
