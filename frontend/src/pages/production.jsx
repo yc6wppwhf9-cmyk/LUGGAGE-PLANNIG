@@ -3,6 +3,24 @@ import { api } from '../api'
 import { useAuth } from '../auth'
 import { Chips, Empty, Fg, Head, Kpis, Loading, Panel, Pill, Search, contains, day, fmt, today, useData, useUi } from '../ui'
 
+// ------------------------------------------------------------------ undo helpers
+
+function useLotUndo() {
+  const { run, ask } = useUi()
+  async function cancel(l) {
+    const v = await ask({
+      title: `Cancel or scrap · ${l.no}`,
+      text: `${l.name} · ${fmt(l.qty)} packs at ${l.stage_name}. Cancel if the packs were never made: their material goes back to plant stock. Scrap if they were spoiled: the material is lost. Either way the packs go back to "still to start" on the plan.`,
+      fields: [
+        { name: 'mode', label: 'What happened', value: 'cancel', options: [{ value: 'cancel', label: 'Cancel · material back to stock' }, { value: 'scrap', label: 'Scrap · material lost' }] },
+        { name: 'qty', label: 'Packs', type: 'number', value: l.qty, min: 1, max: l.qty, step: 1 },
+      ], ok: 'Confirm', danger: true,
+    })
+    if (v) run(() => api.post(`/lots/${l.no}/cancel`, { qty: v.qty, scrap: v.mode === 'scrap' }))
+  }
+  return { back: (l) => run(() => api.post(`/lots/${l.no}/back`)), cancel }
+}
+
 // ------------------------------------------------------------------ start batches
 
 export function Start() {
@@ -31,6 +49,7 @@ export function Start() {
       const rows = all.filter((x) => (show === 'All' || x.to_start > 0) && contains(q, x.sku, x.name, x.po))
       const sum = (k) => all.reduce((a, x) => a + x[k], 0)
       const canNow = all.reduce((a, x) => a + Math.min(x.to_start, x.can_make), 0)
+      const sent = !!d.plan_sent_at
       return (
         <>
           <Head title="Start batches" text="Start work in plan order. Each line can start only as many packs as the plant's stock allows.">
@@ -43,6 +62,9 @@ export function Start() {
             { label: 'Packed', value: fmt(sum('packed')), sub: 'waiting for barcode' },
             { label: 'Produced', value: fmt(sum('produced')) },
           ]} />
+          {!sent && all.some((x) => !x.carried) && (
+            <Panel title="Waiting for Planning"><Empty>Planning has loaded this month's plan but not sent it yet. You can start batches once it is sent.</Empty></Panel>
+          )}
           <Panel title="Plan lines" acts={<><Chips value={show} options={['To start', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}
             note="'Material allows' looks at one line at a time. Lines share components, so FG-wise shortage shows what is left after higher-priority lines.">
             {rows.length ? (
@@ -56,7 +78,7 @@ export function Start() {
                     <td className="n" style={{ color: x.to_start && x.can_make < x.to_start ? 'var(--bad)' : undefined, fontWeight: 600 }}>{fmt(x.can_make)}</td>
                     <td style={{ whiteSpace: 'normal', maxWidth: 240 }}><small>{x.to_start ? x.limited_by.slice(0, 2).join(', ') + (x.limited_by.length > 2 ? ` +${x.limited_by.length - 2}` : '') : '—'}</small></td>
                     <td className="n">{fmt(x.in_process)}</td><td className="n">{fmt(x.produced)}</td>
-                    <td><div className="row-acts">{can('produce') && x.to_start > 0 && (
+                    <td><div className="row-acts">{can('produce') && sent && x.to_start > 0 && (
                       <button disabled={!x.can_make} onClick={() => start(x)} title={x.can_make ? '' : 'Not enough material'}>Start</button>
                     )}</div></td>
                   </tr>
@@ -76,6 +98,7 @@ export function Wip() {
   const state = useData('/lots')
   const { can } = useAuth()
   const { run } = useUi()
+  const undo = useLotUndo()
   const [plant, setPlant] = useState('All')
   const now = today()
   return (
@@ -104,7 +127,13 @@ export function Wip() {
                         <div className="row"><b>{l.no}</b>{l.eta < now ? <Pill tone="bad">Due {day(l.eta)}</Pill> : <span>Due {day(l.eta)}</span>}</div>
                         <div><b>{l.sku}</b><small>{l.name}</small></div>
                         <div className="row"><span>{fmt(l.qty)} packs · {l.plant}</span><span>{l.goes_to}</span></div>
-                        {can('produce') && <button className="alt" onClick={() => run(() => api.post(`/lots/${l.no}/move`))}>Move to {d.stages[i + 1]}</button>}
+                        {can('produce') && <>
+                          <button className="alt" onClick={() => run(() => api.post(`/lots/${l.no}/move`))}>Move to {d.stages[i + 1]}</button>
+                          <div className="row">
+                            {i > 0 ? <button className="link" onClick={() => undo.back(l)}>Back to {d.stages[i - 1]}</button> : <span />}
+                            <button className="link" onClick={() => undo.cancel(l)}>Cancel / scrap</button>
+                          </div>
+                        </>}
                       </div>
                     ))}
                     {!ls.length && <small style={{ padding: '4px' }}>Nothing here.</small>}
@@ -123,8 +152,20 @@ export function Wip() {
 
 export function Release() {
   const state = useData('/lots')
+  const items = useData('/overview')
   const { can } = useAuth()
   const { run, ask } = useUi()
+  const undo = useLotUndo()
+
+  async function unbarcode(x) {
+    const free = x.po ? x.reserved : x.open
+    const v = await ask({
+      title: `Undo barcode · ${x.sku}`,
+      text: `${x.name}. ${fmt(free)} released packs are free to take back. Packs that are held, ordered or dispatched stay released. The packs go back to Packed as a new batch.`,
+      fields: [{ name: 'qty', label: 'Packs', type: 'number', value: free, min: 1, max: free, step: 1 }], ok: 'Undo barcode',
+    })
+    if (v) run(() => api.post(`/plan/${x.id}/unbarcode`, v))
+  }
   return (
     <Loading state={state}>{(d) => {
       const rows = d.rows.filter((l) => l.stage === 3)
@@ -142,11 +183,30 @@ export function Release() {
                       const v = await ask({ title: `Barcode ${l.no}`, text: `${l.name} · ${fmt(l.qty)} packs packed. Release part of it if only some are barcoded.`,
                         fields: [{ name: 'qty', label: 'Packs barcoded', type: 'number', value: l.qty, min: 1, max: l.qty, step: 1 }], ok: 'Release' })
                       if (v) run(() => api.post(`/lots/${l.no}/barcode`, v))
-                    }}>Barcode</button>}</div></td></tr>
+                    }}>Barcode</button>}
+                    {can('produce') && <button className="ghost" onClick={() => undo.back(l)}>Back to {d.stages[2]}</button>}
+                    {can('produce') && <button className="ghost" onClick={() => undo.cancel(l)}>Cancel / scrap</button>}</div></td></tr>
                 ))}</tbody>
               </table></div>
             ) : <Empty>No packed batches waiting.</Empty>}
           </Panel>
+          {can('produce') && items.data && (() => {
+            const rel = items.data.items.filter((x) => (x.po ? x.reserved : x.open) > 0)
+            return (
+              <Panel title="Released packs" note="Barcoded by mistake? Take free packs back to Packed. Packs already held, ordered or dispatched cannot be taken back.">
+                {rel.length ? (
+                  <div className="scroll"><table>
+                    <thead><tr><th>Plant</th><th>FG INV</th><th>Goes to</th><th className="n">Free to take back</th><th /></tr></thead>
+                    <tbody>{rel.map((x) => (
+                      <tr key={x.id}><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td><td>{x.po || 'DMS open pool'}</td>
+                        <td className="n">{fmt(x.po ? x.reserved : x.open)}</td>
+                        <td><div className="row-acts"><button className="ghost" onClick={() => unbarcode(x)}>Undo barcode</button></div></td></tr>
+                    ))}</tbody>
+                  </table></div>
+                ) : <Empty>No free released packs.</Empty>}
+              </Panel>
+            )
+          })()}
         </>
       )
     }}</Loading>

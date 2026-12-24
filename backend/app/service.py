@@ -1,14 +1,15 @@
 """Every change to the workspace. Each public function is one database transaction: it checks
 the rule, writes the change and one line of activity, or changes nothing at all."""
 from datetime import timedelta
+from math import isfinite
 
 from sqlalchemy import delete, insert, select, update
 
 from . import db as T
-from .db import get_meta, log as _log, next_no, one, rows, set_meta, tx
+from .db import get_meta, log as _log, next_no, one, read, rows, set_meta, tx
 from .engine import STAGES, Snapshot, coverage_at_import, explode, group_plan, rnd
 from .errors import NotFound, UserError
-from .parsing import norm
+from .parsing import norm, tidy
 
 TEAM = {'admin': 'Admin', 'planning': 'Planning', 'warehouse': 'Warehouse', 'production': 'Production',
         'sales': 'Sales', 'viewer': 'Viewer'}
@@ -114,8 +115,13 @@ async def _ensure_materials(c):
 
 
 async def _clear_plan(c):
-    for t in (T.lots, T.bookings, T.orders, T.requests, T.plan_rows, T.items):
-        await c.execute(delete(t))
+    """Remove this month's plan lines and what hangs off them. Lines carried over from last month stay.
+    Before the month starts, orders and requests can only belong to carried lines, so they stay too."""
+    mine = select(T.items.c.id).where(T.items.c.carried.is_(False))
+    await c.execute(delete(T.lots).where(T.lots.c.item_id.in_(mine)))
+    await c.execute(delete(T.bookings).where(T.bookings.c.item_id.in_(mine)))
+    await c.execute(delete(T.plan_rows))
+    await c.execute(delete(T.items).where(T.items.c.carried.is_(False)))
 
 
 async def upload_bom(rows_in, summary, filename, user):
@@ -154,17 +160,23 @@ async def upload_stock(plant, rows_in, summary, filename, user):
         cy = await cycle(c)
         _, names = await _components(c)
         if not cy.get('started'):
-            # before the month starts the file is the plant's opening stock
-            await c.execute(delete(T.materials).where(T.materials.c.plant == plant))
-            docs, seen = [], set()
+            # before the month starts the file is the plant's opening stock. Material already in
+            # transit (carried over from last month) stays in transit.
+            have = {m['key']: m for m in await rows(c, select(T.materials).where(T.materials.c.plant == plant))}
+            await c.execute(update(T.materials).where(T.materials.c.plant == plant).values(on_hand=0))
+            new, seen = [], set()
             for r in rows_in:
                 k = _stock_key(r, names)
-                if k not in seen:
-                    seen.add(k)
-                    docs.append({'plant': plant, 'key': k, 'code': r['code'], 'name': r['component'], 'unit': r['unit'],
-                                 'on_hand': r['qty'], 'in_transit': 0})
-            if docs:
-                await c.execute(insert(T.materials), docs)
+                if k in seen:
+                    continue
+                seen.add(k)
+                vals = {'code': r['code'], 'name': r['component'], 'unit': r['unit'], 'on_hand': r['qty']}
+                if k in have:
+                    await c.execute(update(T.materials).where(T.materials.c.id == have[k]['id']).values(**vals))
+                else:
+                    new.append({'plant': plant, 'key': k, 'in_transit': 0, **vals})
+            if new:
+                await c.execute(insert(T.materials), new)
             await _ensure_materials(c)
             msg = f'{plant} opening stock loaded · {summary}'
         else:
@@ -208,22 +220,79 @@ async def upload_plan(rows_in, summary, filename, user):
         for m in await rows(c, select(T.materials)):
             stock.setdefault(m['plant'], {})[m['key']] = m['on_hand']
         cov = coverage_at_import(rows_in, boms, stock)
+        # a new plan is a draft: Production works to it only once Planning sends it
         await update_cycle(c, **{'inputs.plan': {'file': filename, 'rows': len(rows_in), 'at': stamp(), 'by': user['name']},
-                                 'coverage_at_import': cov, 'plan_sent_at': stamp()})
-        msg = f'Production plan loaded · {summary}'
+                                 'coverage_at_import': cov, 'plan_sent_at': None})
+        msg = f'Production plan loaded · {summary} · send it to Production when ready'
         await log(c, user, msg)
         return {'message': msg, 'lines': len(its), **cov}
 
 
-async def reset_cycle(user):
+def _plain(v):
+    """Dates to text, so a record can be stored as JSON."""
+    if isinstance(v, dict):
+        return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    return v.isoformat() if hasattr(v, 'isoformat') else v
+
+
+async def close_month(label, user):
+    """Archive the month, then carry over everything still in flight so nothing is lost:
+    material stock and transit, batches in progress, unsold and reserved packs, active holds and
+    bookings, processing DMS orders and open material requests. The BOM stays loaded."""
     async with tx() as c:
-        await _clear_plan(c)
-        await c.execute(delete(T.bom_rows))
-        await c.execute(delete(T.boms))
-        await c.execute(delete(T.materials))
-        await c.execute(delete(T.meta).where(T.meta.c.key.in_(['cycle', 'components'])))
-        await log(c, user, 'Workspace cleared for a new month')
-        return {'message': 'Workspace cleared. Load the BOM, plant stock and the plan for the new month.'}
+        s = await snapshot(c)
+        cy = await cycle(c)
+        label = (label or '').strip()[:40] or T.now().strftime('%Y-%m')
+        lines = []
+        for i in s.order:
+            x = s.items[i]
+            lines.append({'priority': x['priority'], 'plant': x['plant'], 'sku': x['sku'], 'name': x['name'],
+                          'channel': x['channel'], 'po': x['po'], 'rate': x['rate'], 'carried_in': x['carried'],
+                          'plan': x['plan'], 'produced': x['released'], 'in_process': s.work(i), 'scrapped': x['scrapped'],
+                          'open': x['open'], 'reserved': x['reserved'], 'held': s.held(i), 'to_ship': s.to_ship(i),
+                          'dispatched': s.shipped(i)})
+        this_month = [l for l in lines if not l['carried_in']]
+        summary = {'lines': len(this_month), 'planned': sum(l['plan'] for l in this_month),
+                   'produced': sum(l['produced'] for l in lines), 'dispatched': sum(l['dispatched'] for l in lines),
+                   'scrapped': sum(l['scrapped'] for l in lines),
+                   'orders': len([o for o in s.orders if o['status'] == 'Dispatched'])}
+        data = _plain({'lines': lines, 'lots': s.lots, 'bookings': list(s.bookings), 'orders': s.orders,
+                       'requests': s.requests, 'materials': list(s.mat.values()), 'cycle': cy})
+        for r in data['bookings']:
+            r.pop('_id', None)
+
+        # carry over: each line keeps only what is still physically here or still being made
+        active = {b['item_id'] for b in s.bookings if b['state'] == 'Active'}
+        kept, packs, wip = 0, 0, 0
+        for n, i in enumerate(s.order):
+            x = s.items[i]
+            work = s.work(i)
+            fg = x['reserved'] if x['po'] else x['open'] + s.held(i) + s.to_ship(i)
+            if not fg and not work and i not in active:
+                await c.execute(delete(T.bookings).where(T.bookings.c.item_id == i))
+                await c.execute(delete(T.items).where(T.items.c.id == i))
+                continue
+            kept, packs, wip = kept + 1, packs + fg, wip + work
+            await c.execute(update(T.items).where(T.items.c.id == i).values(
+                priority=n - 100000, carried=True, plan=fg + work, draft=fg + work, released=fg, dispatched=0, scrapped=0,
+                ordered=fg + work if x['po'] else 0,
+                channel=x['channel'] if x['carried'] else f'{x["channel"]} · from {label}'))
+        await c.execute(delete(T.bookings).where(T.bookings.c.state != 'Active'))
+        await c.execute(update(T.bookings).values(qty=T.bookings.c.qty - T.bookings.c.sent, sent=0))
+        await c.execute(delete(T.orders).where(T.orders.c.status != 'Processing'))
+        await c.execute(delete(T.requests).where(T.requests.c.status.in_(['Received', 'Cancelled'])))
+        await c.execute(delete(T.plan_rows))
+
+        await c.execute(insert(T.months).values(label=label, closed_at=T.now(), closed_by=user['name'],
+                                                summary=summary, data=data))
+        inputs = {k: v for k, v in cy.get('inputs', {}).items() if k == 'bom'}
+        await set_meta(c, 'cycle', {'started': False, 'inputs': inputs, 'plan_sent_at': None, 'carried_from': label})
+        msg = (f'Month {label} closed and archived · carried over {packs} finished packs and {wip} packs in production '
+               f'on {kept} lines, plus plant stock. Load the plan for the new month.')
+        await log(c, user, msg)
+        return {'message': msg, 'label': label, 'carried_lines': kept, 'carried_packs': packs, 'carried_wip': wip}
 
 
 # ------------------------------------------------------------------ plan
@@ -244,6 +313,7 @@ async def set_draft(item_id, qty, user):
     async with tx() as c:
         s = await snapshot(c)
         x = await _item(c, item_id)
+        check(not x['carried'], 'This line was carried over from last month. It holds that stock and work, so it has no plan to change.')
         started = x['plan'] - s.left(x['id'])
         q = whole(qty, x['ordered'] if x['po'] else 100000, max(1, started), 'Monthly plan')
         await c.execute(update(T.items).where(T.items.c.id == x['id']).values(draft=q))
@@ -254,6 +324,7 @@ async def set_draft(item_id, qty, user):
 async def send_plan(user):
     async with tx() as c:
         s = await snapshot(c)
+        check(any(not s.items[i]['carried'] for i in s.order), 'Load the production plan first.')
         for i in s.order:
             x = s.items[i]
             check(x['draft'] >= x['plan'] - s.left(i), f'The draft for {x["sku"]} is below work already started.')
@@ -335,10 +406,163 @@ async def unplanned_receipt(plant, key, qty, user):
         return {'message': 'Receipt recorded'}
 
 
+def _plural(n, word):
+    return f'{n} {word}{"" if n == 1 else "s"}'
+
+
+def default_factor(supplier_unit, unit):
+    """How many of our units one supplier unit holds: a pair of wheels is 2 pieces."""
+    return 2 if norm(supplier_unit) in ('pair', 'pairs', 'pr') and norm(unit) in ('pcs', 'pc', 'nos', 'no', 'piece', 'pieces') else 1
+
+
+async def _match_supplier(c, plant, rows_in):
+    """Turn supplier-invoice lines into component lines with the saved matches.
+
+    Returns (rows, lines marked 'not a component', None), or, when a description has never been
+    matched, a 'needs_match' answer listing those lines and this plant's components to pick from.
+    """
+    sup = [r for r in rows_in if r.get('supplier')]
+    if not sup:
+        return rows_in, 0, None
+    saved = await get_meta(c, 'supplier_names', {})
+    new = [r for r in sup if norm(r['component']) not in saved]
+    if new:
+        mats = await rows(c, select(T.materials).where(T.materials.c.plant == plant).order_by(T.materials.c.name))
+        return rows_in, 0, {
+            'needs_match': True, 'plant': plant, 'container': sup[0].get('container', ''),
+            'lines': [{'name': r['component'], 'unit': r['unit'], 'qty': r['qty']} for r in new],
+            'known': len(sup) - len(new),
+            'components': [{'key': m['key'], 'code': m['code'] or '', 'name': m['name'], 'unit': m['unit'] or ''} for m in mats]}
+    out, ignored = [r for r in rows_in if not r.get('supplier')], 0
+    for r in sup:
+        m = saved[norm(r['component'])]
+        if not m.get('key'):
+            ignored += 1
+            continue
+        out.append({**r, 'key': m['key'], 'code': '', 'unit': '', 'qty': rnd(r['qty'] * (m.get('factor') or 1))})
+    return out, ignored, None
+
+
+async def supplier_names():
+    async with read() as c:
+        saved = await get_meta(c, 'supplier_names', {})
+        mats = {m['key']: m for m in await rows(c, select(T.materials).order_by(T.materials.c.name))}
+    out = [{'name': v.get('name', k), 'key': v.get('key') or '', 'factor': v.get('factor') or 1, 'unit': v.get('unit', ''),
+            'component': (mats[v['key']]['name'] if v.get('key') in mats else '')} for k, v in saved.items()]
+    comps = [{'key': m['key'], 'code': m['code'] or '', 'name': m['name'], 'unit': m['unit'] or ''} for m in mats.values()]
+    return {'rows': sorted(out, key=lambda r: r['name'].lower()), 'components': comps}
+
+
+async def save_supplier_names(items, user):
+    """items: [{name, unit, key ('' = not a component), factor}]; an item with delete=True is forgotten."""
+    check(isinstance(items, list) and 0 < len(items) <= 2000, 'Nothing to save.')
+    async with tx() as c:
+        saved = await get_meta(c, 'supplier_names', {})
+        known = {m['key'] for m in await rows(c, select(T.materials.c.key))}
+        n = 0
+        for it in items:
+            name = tidy(it.get('name'))[:200]
+            check(name and not any(ch in name for ch in '<>'), 'Check the supplier description.')
+            if it.get('delete'):
+                saved.pop(norm(name), None)
+                n += 1
+                continue
+            key = str(it.get('key') or '')
+            check(not key or key in known, f'Pick a component for "{name}".')
+            try:
+                f = float(it.get('factor') or 1)
+            except (TypeError, ValueError):
+                f = 0
+            check(isfinite(f) and 0 < f <= 100000, f'The conversion for "{name}" must be a number above 0.')
+            saved[norm(name)] = {'name': name, 'unit': tidy(it.get('unit'))[:40], 'key': key or None, 'factor': rnd(f)}
+            n += 1
+        await set_meta(c, 'supplier_names', saved)
+        await log(c, user, f'Supplier invoice names matched: {n}')
+        return {'message': f'{_plural(n, "supplier name")} saved'}
+
+
+async def upload_packing(plant, rows_in, filename, ref, user):
+    """A container's packing list: what was really loaded for a plant.
+
+    Each row ships the plant's open requests for that component, oldest first. A request the
+    container only partly covers goes in transit with what was loaded, and a new request is
+    raised for the rest. Loaded beyond what was requested goes in transit as well. Requests
+    for components not on the list stay open for the next container.
+    """
+    ref = (ref or next((r['container'] for r in rows_in if r.get('container')), '') or filename)[:60]
+    check(not any(ch in ref for ch in '<>'), 'Check the container number.')
+    async with tx() as c:
+        _, names = await _components(c)
+        rows_in, ignored, ask = await _match_supplier(c, plant, rows_in)
+        if ask:  # new supplier descriptions: nothing changes until each is matched once
+            return ask
+        lines, unknown, extra, split, keys = [], [], 0, [], set()
+        for r in rows_in:
+            if r['qty'] <= 0:
+                continue
+            k = r.get('key') or _stock_key(r, names)
+            m = await one(c, select(T.materials).where(T.materials.c.plant == plant, T.materials.c.key == k))
+            if not m:
+                unknown.append(r['code'] or r['component'])
+                continue
+            check(not r['unit'] or not m['unit'] or norm(m['unit']) == norm(r['unit']),
+                  f'{plant} · {m["name"]} is counted in {m["unit"]}, not {r["unit"]}. Fix the packing list.')
+            keys.add(k)
+            left = rnd(r['qty'])
+            for q in await rows(c, select(T.requests).where(T.requests.c.plant == plant, T.requests.c.key == k,
+                                                           T.requests.c.status == 'Requested').order_by(T.requests.c.id)):
+                if left <= 0:
+                    break
+                take = min(left, q['qty'])
+                await c.execute(update(T.requests).where(T.requests.c.id == q['id']).values(
+                    qty=take, status='In transit', shipped_at=T.now(), container=ref))
+                if take < q['qty']:
+                    no = await next_no(c, 'request', 'MR-')
+                    await c.execute(insert(T.requests).values(
+                        no=no, plant=plant, key=k, name=q['name'], unit=q['unit'], qty=rnd(q['qty'] - take), status='Requested',
+                        raised_at=T.now(), raised_by=f'Auto · {q["no"]} short on {ref}', received=0))
+                    split.append(f'{no} for {rnd(q["qty"] - take):g} {q["unit"]} {q["name"]}')
+                left = rnd(left - take)
+            if left > 0:  # loaded beyond the open requests: still on its way, so track it
+                no = await next_no(c, 'request', 'MR-')
+                await c.execute(insert(T.requests).values(
+                    no=no, plant=plant, key=k, name=m['name'], unit=m['unit'] or '', qty=left, status='In transit',
+                    raised_at=T.now(), raised_by='Packing list · not requested', shipped_at=T.now(), received=0, container=ref))
+                extra += 1
+            await c.execute(update(T.materials).where(T.materials.c.id == m['id'])
+                            .values(in_transit=T.materials.c.in_transit + rnd(r['qty'])))
+            lines.append(m['name'])
+        check(lines, f'Nothing in this packing list matches {plant} components.' + (
+            f' Not found: {", ".join(unknown[:3])}.' if unknown else ''))
+        await mark_started(c)
+        # what the plan can start once this container arrives (stock + everything in transit)
+        s = await snapshot(c)
+        hit = [r for r in s.fg_short(with_transit=True) if r['plant'] == plant
+               and any(b['key'] in keys for b in s.items[r['item_id']]['bom'])]
+        msg = f'Container {ref} in transit to {plant} · {_plural(len(lines), "component")}'
+        if split:
+            msg += f' · short loaded, new request{"s" if len(split) > 1 else ""} raised: {"; ".join(split[:3])}' + (
+                f' and {len(split) - 3} more' if len(split) > 3 else '')
+        if extra:
+            msg += f' · {_plural(extra, "component")} loaded beyond what was requested'
+        if unknown:
+            msg += f' · not used at {plant}, skipped: {", ".join(unknown[:3])}' + (
+                f' and {len(unknown) - 3} more' if len(unknown) > 3 else '')
+        if ignored:
+            msg += f' · {_plural(ignored, "invoice line")} marked as not a component, skipped'
+        if hit:
+            msg += (f' · counting this container, the plan lines using it can start '
+                    f'{sum(r["can_start"] for r in hit):g} of {sum(r["to_start"] for r in hit):g} packs')
+        await log(c, user, msg)
+        return {'message': msg, 'container': ref, 'short': split,
+                'lines': [{'sku': s.items[r['item_id']]['sku'], 'to_start': r['to_start'], 'can_start': r['can_start']} for r in hit]}
+
+
 # ------------------------------------------------------------------ production
 
 async def start_lot(item_id, qty, eta, user):
     async with tx() as c:
+        check((await cycle(c)).get('plan_sent_at'), 'Planning has not sent the plan to Production yet.')
         s = await snapshot(c)
         x = await _item(c, item_id)
         q = whole(qty, min(s.left(x['id']), s.can(x['id'])), 1, 'Packs to start')
@@ -369,6 +593,68 @@ async def move_lot(no, user):
         await c.execute(update(T.lots).where(T.lots.c.id == l['id']).values(stage=l['stage'] + 1))
         await log(c, user, f'{no} moved to {STAGES[l["stage"] + 1]}')
         return {'message': f'{no} moved to {STAGES[l["stage"] + 1]}'}
+
+
+async def move_lot_back(no, user):
+    async with tx() as c:
+        l = await _lot(c, no)
+        check(l['stage'] > 0, 'This batch is at the first stage.')
+        await c.execute(update(T.lots).where(T.lots.c.id == l['id']).values(stage=l['stage'] - 1))
+        await log(c, user, f'{no} moved back to {STAGES[l["stage"] - 1]}')
+        return {'message': f'{no} moved back to {STAGES[l["stage"] - 1]}'}
+
+
+async def cancel_lot(no, qty, scrap, user):
+    """Take packs out of a batch. Cancel: they were never made, so their material goes back to plant
+    stock. Scrap: the material is lost. Either way the packs are still to make on the plan."""
+    async with tx() as c:
+        s = await snapshot(c)
+        l = await _lot(c, no)
+        x = await _item(c, l['item_id'])
+        hi = l['qty']
+        if not x['po']:
+            hi = min(hi, s.work(x['id']) - s.queued(x['id']))
+            check(hi > 0, f'Distributors have pre-booked the packs in production for {x["sku"]}. '
+                          'Release those bookings first.')
+        q = whole(qty, hi, 1, 'Packs')
+        if q == l['qty']:
+            await c.execute(delete(T.lots).where(T.lots.c.id == l['id']))
+        else:
+            await c.execute(update(T.lots).where(T.lots.c.id == l['id']).values(qty=l['qty'] - q))
+        vals = {}
+        if scrap:
+            vals['scrapped'] = T.items.c.scrapped + q
+        else:
+            for b in x['bom']:
+                back = rnd(b['qty'] * q)
+                if back > 0:
+                    await c.execute(update(T.materials).where(T.materials.c.plant == x['plant'], T.materials.c.key == b['key'])
+                                    .values(on_hand=T.materials.c.on_hand + back))
+        if x['carried']:  # a carried line has no plan of its own: it only shrinks
+            vals.update(plan=T.items.c.plan - q, draft=T.items.c.draft - q,
+                        **({'ordered': T.items.c.ordered - q} if x['po'] else {}))
+        if vals:
+            await c.execute(update(T.items).where(T.items.c.id == x['id']).values(**vals))
+        what = 'scrapped · material lost' if scrap else 'cancelled · material back in stock'
+        await log(c, user, f'{q} packs of {no} ({x["sku"]}) {what}')
+        return {'message': f'{q} packs of {no} {"scrapped" if scrap else "cancelled"}'}
+
+
+async def unbarcode(item_id, qty, user):
+    """Undo a barcode: released packs that are still free go back to Packed as a new batch."""
+    async with tx() as c:
+        x = await _item(c, item_id)
+        free = x['reserved'] if x['po'] else x['open']
+        check(free > 0, 'No released packs are free to take back. Packs that are held, ordered or dispatched stay released.')
+        q = whole(qty, free, 1, 'Packs')
+        col = 'reserved' if x['po'] else 'open'
+        await c.execute(update(T.items).where(T.items.c.id == x['id']).values(
+            **{'released': T.items.c.released - q, col: T.items.c[col] - q}))
+        no = await next_no(c, 'lot', 'B-')
+        await c.execute(insert(T.lots).values(no=no, item_id=x['id'], qty=q, stage=3, eta=T.now().date().isoformat(),
+                                              plant=x['plant'], started_at=T.now()))
+        await log(c, user, f'Barcode undone · {q} packs of {x["sku"]} back to Packed as {no}')
+        return {'message': f'{q} packs back to Packed as {no}', 'no': no}
 
 
 async def _allocate(c, item_id, q):
@@ -427,7 +713,8 @@ async def _reserve(c, item_id, source, kind, customer, qty, dist=None):
         no=no, item_id=x['id'], sku=x['sku'], qty=q, customer=customer, source=source, type=kind,
         allocated=q if source == 'SOH' else 0, sent=0, created_at=t,
         expires_at=t + timedelta(hours=st['hold_hours']) if kind == '48h hold' else None, state='Active', distributor=dist))
-    await mark_started(c)
+    if not x['carried']:  # selling last month's stock does not lock this month's plan
+        await mark_started(c)
     return no, q
 
 
@@ -530,6 +817,7 @@ async def dms_order(sku, qty, distributor, ref=None):
         if ref:
             old = await one(c, select(T.orders).where(T.orders.c.ref == ref))
             if old:  # the DMS retried the same checkout: same answer, no second order
+                check(old['sku'] == sku and old['qty'] == qty and old['distributor'] == distributor, 'Order reference already used with different details.')
                 return order_out(old)
         st = await settings(c)
         check(st['sync_on'], 'Luggage ordering on the DMS is paused.')
@@ -547,11 +835,16 @@ async def dms_order(sku, qty, distributor, ref=None):
                 taken.append({'item_id': x['id'], 'qty': k})
                 r -= k
         no = await next_no(c, 'order', 'ORD-', 10480)
-        rate = next((x['rate'] for x in lines if x['rate'] is not None), None)
+        used = {t['item_id'] for t in taken}
+        rates = [x['rate'] for x in lines if x['id'] in used]
+        check(rates and all(rate is not None and isfinite(rate) and rate > 0 for rate in rates), 'A valid rate is required for this SKU.')
+        check(len(set(rates)) == 1, 'Selected stock has inconsistent rates for this SKU.')
+        rate = rates[0]
         o = {'no': no, 'ref': ref, 'sku': sku, 'name': lines[0]['name'], 'qty': q, 'rate': rate, 'amount': q * (rate or 0),
              'distributor': distributor, 'status': 'Processing', 'placed_at': T.now(), 'lines': taken}
         await c.execute(insert(T.orders).values(**o))
-        await mark_started(c)
+        if any(not x['carried'] for x in lines if x['id'] in used):  # selling carried stock does not lock the plan
+            await mark_started(c)
         await _log(c, distributor, DMS, f'{distributor} ordered {q} packs of {sku} · {no}')
         return order_out(o)
 

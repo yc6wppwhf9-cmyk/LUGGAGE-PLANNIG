@@ -57,7 +57,7 @@ The first start creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. That on
 | production | start batches, move stages, barcode |
 | sales | holds and bookings |
 | viewer | look only |
-| admin | everything, plus team, settings and clearing the month |
+| admin | everything, plus team, settings and closing the month |
 
 ## 3. Web app (`frontend/`)
 
@@ -92,7 +92,22 @@ Plan details:
 - A blank PO (or `STOCK` / `OPEN`) means the open pool. Those packs go on sale on the DMS.
 - A line with a PO is reserved for that customer.
 
-Stock details: before the month starts, a stock file is the plant's opening stock. After that it is a stock count that sets on-hand.
+Stock details: before the month starts, a stock file is the plant's opening stock (material already in transit stays in transit). After that it is a stock count that sets on-hand.
+
+### Container packing lists
+
+When a container is loaded for a plant, the warehouse uploads its packing list in **Material inward → Upload packing list** instead of pressing **Ship**. Columns: `Component Code` and/or `Component`, `Unit`, `Qty` (also read as Quantity, Shipped Qty, Packed Qty), and optionally `Container`. Rows for the same component (one per carton) are added up.
+
+- Each row ships the plant's open requests for that component, oldest first, with the quantity really loaded. If Planning asked for 100 and the container carries 70, the request goes in transit with 70 and a new request for the other 30 is raised automatically.
+- Anything loaded beyond the open requests also goes in transit, so it is not lost.
+- Requests for components not on the list stay open for the next container.
+- Planning sees the real numbers: the material plan's "In transit" column, and **Count material in transit** on the FG shortage page shows what each line can start once the container arrives. The upload message says how many packs the affected lines can start.
+
+### The month
+
+1. Planning loads the BOM, plant stock and the plan. The plan is a draft until Planning presses **Send plan to production**; Production cannot start batches before that. Sending (or any other work) locks the BOM and plan files.
+2. Mistakes can be undone. Production can move a batch back a stage; cancel packs from a batch (material goes back to plant stock) or scrap them (material lost); and undo a barcode, which sends free released packs back to Packed. Cancelled and scrapped packs are still to make on the plan.
+3. An admin closes the month in **Admin → Settings**. The month is saved under **Past months** (download as Excel) and everything still in flight carries over: plant stock and transit, batches in production, unsold and reserved packs, holds, bookings, undispatched DMS orders and open material requests. Carried lines are marked "from <month>" and sell first on the DMS. Selling them does not lock the new month's plan.
 
 ## 5. DMS integration
 
@@ -119,5 +134,5 @@ cd backend
 TEST_DATABASE_URL=postgresql://postgres@localhost:5432/luggage_test pytest -q
 ```
 
-They cover file parsing, roles, a full month from upload to dispatch, bookings on incoming stock, and stock counts.
+They cover file parsing, roles, a full month from upload to dispatch, bookings on incoming stock, stock counts, sending the plan, undoing production steps, and closing a month with carry-over.
 A consistency check after every step confirms produced = open + held + to ship + dispatched.

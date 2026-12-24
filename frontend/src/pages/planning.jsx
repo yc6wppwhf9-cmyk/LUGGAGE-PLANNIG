@@ -21,6 +21,7 @@ const INPUTS = [
 
 export function Inputs() {
   const state = useData('/overview')
+  const go = useNavigate()
   const { can } = useAuth()
   const { run, ask } = useUi()
   const [busy, setBusy] = useState('')
@@ -47,8 +48,8 @@ export function Inputs() {
           ]} />
           <Panel title="Files for this month" acts={d.started ? <Pill tone="warn">Month in progress</Pill> : <Pill>Not started</Pill>}
             note={d.started
-              ? 'Work has started, so the BOM and plan are locked. Stock files now count as stock checks. An admin can clear the workspace in Settings for a new month.'
-              : 'Load in this order: BOM → stock → plan. Loading a new BOM clears the plan.'}>
+              ? 'Work has started, so the BOM and plan are locked. Stock files now count as stock checks. At month end an admin closes the month in Admin → Settings.'
+              : `Load in this order: BOM → stock → plan, then send the plan to Production from the Production plan page. Loading a new BOM clears the plan.${d.carried_from ? ` Stock and work carried over from ${d.carried_from} stay.` : ''}`}>
             <div className="imports">
               {INPUTS.map((inp) => {
                 const info = d.inputs[inp.key]
@@ -72,6 +73,9 @@ export function Inputs() {
               })}
             </div>
           </Panel>
+          {can('send_plan') && d.inputs.plan && !d.plan_sent_at && (
+            <Panel title="Plan not sent yet"><Empty>Production cannot start batches until the plan is sent. Check it on <button className="link" onClick={() => go('/planning/plan')}>Production plan</button> and press Send.</Empty></Panel>
+          )}
           {d.coverage_at_import && (
             <Panel title="When the plan was loaded">
               <div className="bars">
@@ -85,12 +89,6 @@ export function Inputs() {
                 </div>
               </div>
             </Panel>
-          )}
-          {can('admin') && !d.started && d.inputs.bom && (
-            <small>Wrong month loaded? <button className="link" onClick={async () => {
-              if (await ask({ title: 'Clear the workspace?', text: 'This removes the BOM, stock, plan and all work recorded for the month.', ok: 'Clear', danger: true }))
-                run(() => api.post('/cycle/reset'))
-            }}>Clear the workspace</button></small>
           )}
         </>
       )
@@ -119,15 +117,20 @@ export function Plan() {
     <Loading state={state}>{(d) => {
       const rows = d.items.filter((x) => (plant === 'All' || x.plant === plant) && contains(q, x.sku, x.name, x.po, x.channel))
       const changed = d.items.filter((x) => x.draft !== x.plan)
-      const tot = (k) => rows.reduce((a, x) => a + x[k], 0)
+      const fresh = d.items.some((x) => !x.carried)
+      const unsent = fresh && !d.plan_sent_at
+      const tot = (k) => rows.reduce((a, x) => a + (k === 'dispatched' || !x.carried ? x[k] : 0), 0)  // carried lines are last month's stock
       return (
         <>
           <Head title="Production plan" text="Each FG line in priority order, with live progress from start to dispatch.">
             {can('send_plan') && (
-              <button disabled={!changed.length} onClick={async () => {
-                if (await ask({ title: 'Send the revised plan?', text: `${changed.length} line${changed.length > 1 ? 's' : ''} changed. Production will work to the new quantities.`, ok: 'Send to production' }))
+              <button disabled={!unsent && !changed.length} onClick={async () => {
+                const text = unsent
+                  ? 'Production can start batches once the plan is sent. The BOM and plan files lock when work starts.'
+                  : `${changed.length} line${changed.length > 1 ? 's' : ''} changed. Production will work to the new quantities.`
+                if (await ask({ title: unsent ? 'Send the plan to Production?' : 'Send the revised plan?', text, ok: 'Send to production' }))
                   run(() => api.post('/plan/send'))
-              }}>{changed.length ? `Send ${changed.length} change${changed.length > 1 ? 's' : ''} to production` : 'Plan is up to date'}</button>
+              }}>{unsent ? 'Send plan to production' : changed.length ? `Send ${changed.length} change${changed.length > 1 ? 's' : ''} to production` : 'Plan is up to date'}</button>
             )}
           </Head>
           <Kpis items={[
@@ -137,7 +140,7 @@ export function Plan() {
             { label: 'Dispatched', value: fmt(tot('dispatched')), meter: pct(tot('dispatched'), tot('plan')), sub: `${pct(tot('dispatched'), tot('plan'))}% complete` },
           ]} />
           <Panel title={`${rows.length} FG lines`} acts={<><Chips value={plant} options={['All', 'B15', 'Cosmus']} onChange={setPlant} /><Search value={q} onChange={setQ} placeholder="FG, name or PO" /></>}
-            note={d.plan_sent_at ? `Plan last sent ${when(d.plan_sent_at)}.` : null}>
+            note={d.plan_sent_at ? `Plan last sent ${when(d.plan_sent_at)}.` : fresh ? 'Not sent to Production yet.' : null}>
             {rows.length ? (
               <div className="scroll"><table>
                 <thead><tr><th>#</th><th>Plant</th><th>FG INV</th><th>Channel · PO</th><th className="n">Rate</th><th className="n">Plan</th>
@@ -148,7 +151,7 @@ export function Plan() {
                     <td>{x.channel || '—'}<small>{x.po || 'Open pool (DMS)'}</small></td>
                     <td className="n">{money(x.rate)}</td>
                     <td className="n">
-                      {can('send_plan') ? <button className="link" onClick={() => editDraft(x)} title="Change the plan">{fmt(x.draft)}</button> : fmt(x.plan)}
+                      {can('send_plan') && !x.carried ? <button className="link" onClick={() => editDraft(x)} title="Change the plan">{fmt(x.draft)}</button> : fmt(x.plan)}
                       {x.draft !== x.plan && <small>was {fmt(x.plan)}</small>}
                     </td>
                     <td className="n">{fmt(x.started)}</td><td className="n">{fmt(x.produced)}</td><td className="n">{fmt(x.dispatched)}</td>

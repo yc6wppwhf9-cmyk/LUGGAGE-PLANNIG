@@ -149,6 +149,7 @@ a{color:var(--brand)}
 .modal label{display:grid;gap:6px;margin:12px 0;font-size:14px;font-weight:600}
 .modal .foot{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
 .modal label.check{display:flex;align-items:center;gap:10px}.modal label.check input{min-height:0;width:20px;height:20px}
+.modal.wide{width:min(980px,100%)}.match{max-height:56vh;overflow:auto;margin-top:12px}.match td{vertical-align:top}.match td:first-child{max-width:340px}.match input{width:100%;min-width:260px}.match .per{display:flex;align-items:center;gap:6px;margin:0;font-weight:400;justify-content:flex-end}.match .per input{width:86px;min-width:0}.match .per small{white-space:nowrap}.match tr.gone td{opacity:.45;text-decoration:line-through}.match small.warn{color:var(--warn)}
 .file{position:relative;overflow:hidden;display:inline-grid;place-items:center}
 .file input{position:absolute;inset:0;opacity:0;cursor:pointer}
 .muted{color:var(--mute)}

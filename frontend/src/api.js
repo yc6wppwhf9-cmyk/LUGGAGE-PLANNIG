@@ -50,4 +50,14 @@ export const api = {
   upload: (p, file) => { const f = new FormData(); f.append('file', file); return request('POST', p, f, true) },
 }
 
+/** Fetch a file with the signed-in token and save it. */
+export async function download(path, filename) {
+  const res = await fetch(API + '/api' + path, { headers: { Authorization: `Bearer ${token.get()}` } })
+  if (!res.ok) throw new ApiError(`Download failed (${res.status})`, res.status)
+  const url = URL.createObjectURL(await res.blob())
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename })
+  document.body.appendChild(a); a.click(); a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export const templateUrl = (kind) => `${API}/api/templates/${kind}`

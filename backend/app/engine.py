@@ -229,12 +229,13 @@ class Snapshot:
             x = self.items[i]
             if x['po']:
                 continue
-            s = m.setdefault(x['sku'], {'sku': x['sku'], 'name': x['name'], 'rate': x['rate'], 'open': 0,
+            rate = x['rate'] if x['rate'] is None or math.isfinite(x['rate']) else None
+            s = m.setdefault(x['sku'], {'sku': x['sku'], 'name': x['name'], 'rate': rate, 'open': 0,
                                         'incoming': 0, 'next_ready': None})
             s['open'] += x['open']
             s['incoming'] += max(0, self.free(i))
             if s['rate'] is None:
-                s['rate'] = x['rate']
+                s['rate'] = rate
             for l in self.lots:
                 if l['item_id'] == i and (not s['next_ready'] or l['eta'] < s['next_ready']):
                     s['next_ready'] = l['eta']

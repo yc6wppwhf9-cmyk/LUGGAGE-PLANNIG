@@ -65,10 +65,40 @@ export function Stock() {
 
 export function Inward() {
   const state = useData('/requests')
-  const { can } = useAuth()
-  const { run, ask } = useUi()
+  const { can, user } = useAuth()
+  const { run, ask, say } = useUi()
   const [show, setShow] = useState('Open')
   const [q, setQ] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [match, setMatch] = useState(null)
+
+  async function packing(file) {
+    const v = await ask({
+      title: 'Container packing list',
+      text: `${file.name} · what was really loaded. Each row ships that plant's open requests oldest first; anything short gets a new request for the rest, so Planning plans from what is actually coming.`,
+      fields: [
+        { name: 'plant', label: 'Going to', options: ['B15', 'Cosmus'], value: user.plant === 'Cosmus' ? 'Cosmus' : 'B15' },
+        { name: 'ref', label: 'Container / invoice no.', hint: 'Leave empty to use the Container column of the file' },
+      ],
+      ok: 'Load packing list',
+    })
+    if (!v) return
+    await load(file, v.plant, v.ref || '')
+  }
+
+  async function load(file, plant, ref) {
+    setBusy(true)
+    const r = await run(() => api.upload(`/uploads/packing-${plant}?ref=${encodeURIComponent(ref)}`, file))
+    setBusy(false)
+    if (r?.needs_match) setMatch({ ...r, file, ref, rows: r.lines.map((l) => ({ ...l, key: null, factor: '' })) })
+  }
+
+  async function savedNames() {
+    const r = await run(() => api.get('/supplier-names'))
+    if (!r) return
+    if (!r.rows.length) return say('No supplier names matched yet. Upload a supplier invoice to start.')
+    setMatch({ edit: true, components: r.components, rows: r.rows.map((x) => ({ ...x, factor: String(x.factor) })) })
+  }
 
   async function receive(r) {
     const v = await ask({
@@ -85,7 +115,16 @@ export function Inward() {
         && contains(q, r.no, r.name, r.plant))
       return (
         <>
-          <Head title="Material inward" text="Requests from Planning: ship them from the central store, then receive them at the plant." />
+          <Head title="Material inward" text="Requests from Planning: ship them from the central store, then receive them at the plant. When a container is loaded, upload its packing list instead of pressing Ship, so short loads are tracked." >
+            {can('move_material') && <Upload label={busy ? 'Reading…' : 'Upload packing list'} disabled={busy} onFile={packing} />}
+            <a href={templateUrl('packing')}><button type="button" className="alt">Template</button></a>
+            {can('move_material') && <button type="button" className="alt" onClick={savedNames}>Supplier names</button>}
+          </Head>
+          {match && <MatchNames m={match} close={() => setMatch(null)} done={async () => {
+            const m = match
+            setMatch(null)
+            if (!m.edit) await load(m.file, m.plant, m.ref)
+          }} />}
           <Kpis items={[
             { label: 'To ship', value: fmt(by('Requested').length), hi: true },
             { label: 'In transit', value: fmt(by('In transit').length) },
@@ -101,7 +140,7 @@ export function Inward() {
                     <td>{r.no}</td><td>{r.plant}</td><td>{r.name}</td>
                     <td className="n">{fmt(r.qty)} {r.unit}{r.status === 'Received' && r.received !== r.qty && <small>{fmt(r.received)} accepted</small>}</td>
                     <td>{when(r.raised_at)}<small>{r.raised_by}</small></td>
-                    <td><Pill>{r.status}</Pill>{r.status === 'Received' && <small>{when(r.received_at)}</small>}{r.status === 'In transit' && <small>since {when(r.shipped_at)}</small>}</td>
+                    <td><Pill>{r.status}</Pill>{r.status === 'Received' && <small>{when(r.received_at)}</small>}{r.status === 'In transit' && <small>since {when(r.shipped_at)}</small>}{r.container && <small>Container {r.container}</small>}</td>
                     <td><div className="row-acts">
                       {can('move_material') && r.status === 'Requested' && <button onClick={() => run(() => api.post(`/requests/${r.no}/ship`))}>Ship</button>}
                       {can('move_material') && r.status === 'In transit' && <button onClick={() => receive(r)}>Receive</button>}
@@ -114,6 +153,90 @@ export function Inward() {
         </>
       )
     }}</Loading>
+  )
+}
+
+// ------------------------------------------------------------------ supplier invoice names
+
+const SKIP = 'Not a component (skip)'
+const label = (c) => `${c.code ? c.code + ' · ' : ''}${c.name}${c.unit ? ` (${c.unit})` : ''}`
+const isPair = (u) => ['pair', 'pairs', 'pr'].includes(String(u || '').trim().toLowerCase())
+const isPiece = (u) => ['pcs', 'pc', 'nos', 'no', 'piece', 'pieces'].includes(String(u || '').trim().toLowerCase())
+
+/** Match each supplier description to one of our components, once. Saved matches load later invoices in one step. */
+function MatchNames({ m, close, done }) {
+  const { run } = useUi()
+  const byLabel = Object.fromEntries(m.components.map((c) => [label(c), c]))
+  const byKey = Object.fromEntries(m.components.map((c) => [c.key, c]))
+  const [rows, setRows] = useState(() => m.rows.map((r) => ({
+    ...r, text: r.key ? (byKey[r.key] ? label(byKey[r.key]) : '') : (m.edit ? SKIP : ''), del: false,
+  })))
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  function pick(i, text) {
+    setRows((rs) => rs.map((r, j) => {
+      if (j !== i) return r
+      const c = byLabel[text]
+      // a newly picked component gets the usual conversion: a pair of wheels is 2 pieces
+      const factor = c && c.key !== r.key ? String(isPair(r.unit) && isPiece(c.unit) ? 2 : 1) : r.factor
+      return { ...r, text, key: c ? c.key : text === SKIP ? '' : null, factor }
+    }))
+  }
+  const set = (i, patch) => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)))
+
+  async function save(e) {
+    e.preventDefault()
+    const bad = rows.find((r) => !r.del && (r.key === null || r.key === undefined))
+    if (bad) return setErr(`Pick a component, or "${SKIP}", for: ${bad.name}`)
+    const badF = rows.find((r) => !r.del && r.key && !(Number(r.factor) > 0))
+    if (badF) return setErr(`Enter how many ${byKey[badF.key]?.unit || 'units'} are in one ${badF.unit || 'supplier unit'} for: ${badF.name}`)
+    setBusy(true)
+    const r = await run(() => api.post('/supplier-names', {
+      items: rows.map((x) => ({ name: x.name, unit: x.unit || '', key: x.key || '', factor: x.key ? Number(x.factor) : 1, delete: x.del })),
+    }))
+    setBusy(false)
+    if (r) done()
+  }
+
+  return (
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && !busy && close()}>
+      <form className="modal wide" onSubmit={save} role="dialog" aria-modal="true" aria-label="Match supplier names">
+        <h2>{m.edit ? 'Supplier names' : 'Match the supplier invoice'}</h2>
+        <p>{m.edit
+          ? 'How supplier invoice lines are read. Change a match or forget it; a forgotten name is asked again on the next invoice.'
+          : `${m.lines.length} line${m.lines.length > 1 ? 's' : ''} on this invoice ${m.lines.length > 1 ? 'are' : 'is'} new${m.known ? ` (${m.known} already known)` : ''}. Pick the ${m.plant} component for each one. This is asked once: later invoices with the same names load straight away. Nothing is loaded until you save.`}</p>
+        <datalist id="match-comps">
+          <option value={SKIP} />
+          {m.components.map((c) => <option key={c.key} value={label(c)} />)}
+        </datalist>
+        <div className="scroll match"><table>
+          <thead><tr><th>On the invoice</th><th>Our component</th><th className="n">Our units in 1</th>{m.edit && <th />}</tr></thead>
+          <tbody>{rows.map((r, i) => {
+            const c = r.key ? byKey[r.key] : null
+            return (
+              <tr key={r.name} className={r.del ? 'gone' : ''}>
+                <td>{r.name}<small>{r.qty !== undefined ? `${fmt(r.qty)} ${r.unit}` : r.unit}</small></td>
+                <td><input list="match-comps" value={r.text} disabled={r.del} aria-label={`Component for ${r.name}`}
+                  placeholder="Type code or name…" onChange={(e) => pick(i, e.target.value)} />
+                  {r.text && r.key === null && <small className="warn">Pick from the list</small>}</td>
+                <td className="n">{r.key ? (
+                  <label className="per"><input type="number" min="0" step="any" value={r.factor} disabled={r.del}
+                    aria-label={`${c?.unit || 'Units'} in one ${r.unit || 'supplier unit'}`} onChange={(e) => set(i, { factor: e.target.value })} />
+                    <small>{c?.unit || 'units'} per {r.unit || 'unit'}</small></label>
+                ) : '—'}</td>
+                {m.edit && <td><button type="button" className="ghost" onClick={() => set(i, { del: !r.del })}>{r.del ? 'Keep' : 'Forget'}</button></td>}
+              </tr>
+            )
+          })}</tbody>
+        </table></div>
+        {err && <p className="err">{err}</p>}
+        <div className="foot">
+          <button type="button" className="ghost" onClick={close} disabled={busy}>Cancel</button>
+          <button type="submit" disabled={busy}>{busy ? 'Saving…' : m.edit ? 'Save' : 'Save and load packing list'}</button>
+        </div>
+      </form>
+    </div>
   )
 }
 
