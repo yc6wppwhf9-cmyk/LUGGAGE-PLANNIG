@@ -3,12 +3,13 @@ import { api } from '../api'
 import { useAuth } from '../auth'
 import { Chips, Empty, Fg, HOME, Head, Kpis, Loading, Panel, Pill, Search, contains, day, fmt, today, useData, useUi } from '../ui'
 
-// ------------------------------------------------------------------ undo helpers
+// ------------------------------------------------------------------ batch actions
 
-function useLotUndo() {
+function useLotActions() {
   const { run, ask } = useUi()
   async function cancel(l) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post(`/lots/${l.no}/cancel`, { qty: v.qty, scrap: v.mode === 'scrap' }),
       title: `Cancel or scrap · ${l.no}`,
       text: `${l.name} · ${fmt(l.qty)} packs at ${l.stage_name}. Cancel if the packs were never made: their material goes back to plant stock. Scrap if they were spoiled or lost: the material is lost. Either way the packs go back to "still to start" on the plan.`,
       fields: [
@@ -16,9 +17,16 @@ function useLotUndo() {
         { name: 'qty', label: 'Packs', type: 'number', value: l.qty, min: 1, max: l.qty, step: 1 },
       ], ok: 'Confirm', danger: true,
     })
-    if (v) run(() => api.post(`/lots/${l.no}/cancel`, { qty: v.qty, scrap: v.mode === 'scrap' }))
   }
-  return { back: (l) => run(() => api.post(`/lots/${l.no}/back`)), cancel }
+  async function part(l, next) {
+    await ask({
+      send: (v) => api.post(`/lots/${l.no}/move`, v),
+      title: `Move part of ${l.no}`,
+      text: `${l.name} · ${fmt(l.qty)} packs at ${l.stage_name}. The packs you move become a new batch in ${next}; the rest stay in ${l.no}.`,
+      fields: [{ name: 'qty', label: `Packs going to ${next}`, type: 'number', min: 1, max: l.qty - 1, step: 1 }], ok: 'Move',
+    })
+  }
+  return { part, back: (l) => run(() => api.post(`/lots/${l.no}/back`)), cancel }
 }
 
 // ------------------------------------------------------------------ start batches
@@ -33,14 +41,14 @@ export function Start() {
 
   async function start(x) {
     const max = Math.min(x.to_start, x.can_make)
-    const v = await ask({
+    await ask({
+      send: (v) => api.post(`/plan/${x.id}/start`, v),
       title: `Start a batch · ${x.sku}`, text: `${x.name} at ${x.plant}. ${fmt(x.to_start)} packs still to start; material allows ${fmt(x.can_make)}. Starting uses the components from plant stock.`,
       fields: [
         { name: 'qty', label: 'Packs', type: 'number', value: max, min: 1, max, step: 1 },
         { name: 'eta', label: 'Target packing date', type: 'date', value: today(7), min: today() },
       ], ok: 'Start batch',
     })
-    if (v) run(() => api.post(`/plan/${x.id}/start`, v))
   }
 
   return (
@@ -98,7 +106,7 @@ export function Wip() {
   const state = useData('/lots')
   const { can } = useAuth()
   const { run } = useUi()
-  const undo = useLotUndo()
+  const undo = useLotActions()
   const [plant, setPlant] = useState('All')
   const now = today()
   return (
@@ -108,7 +116,7 @@ export function Wip() {
       const late = rows.filter((l) => l.stage < 3 && l.eta < now)
       return (
         <>
-          <Head title="Work in progress" text="Move each batch on as it finishes a stage. Packed B15 batches go to Barcode & release; Cosmus batches are received back at B15 first.">
+          <Head title="Work in progress" text="Move each batch on as it finishes a stage, or only the packs that are ready. Packed B15 batches go to Barcode & release; Cosmus batches are received back at B15 first.">
             <Chips value={plant} options={['All', 'B15', 'Cosmus']} onChange={setPlant} />
           </Head>
           <Kpis items={[
@@ -128,7 +136,8 @@ export function Wip() {
                         <div><b>{l.sku}</b><small>{l.name}</small></div>
                         <div className="row"><span>{fmt(l.qty)} packs · {l.plant}</span><span>{l.goes_to}</span></div>
                         {can('produce', l.plant) && <>
-                          <button className="alt" onClick={() => run(() => api.post(`/lots/${l.no}/move`))}>Move to {d.stages[i + 1]}</button>
+                          <button className="alt" onClick={() => run(() => api.post(`/lots/${l.no}/move`))}>Move {l.qty > 1 ? 'all ' : ''}to {d.stages[i + 1]}</button>
+                          {l.qty > 1 && <button className="ghost" onClick={() => undo.part(l, d.stages[i + 1])}>Move part of it</button>}
                           <div className="row">
                             {i > 0 ? <button className="link" onClick={() => undo.back(l)}>Back to {d.stages[i - 1]}</button> : <span />}
                             <button className="link" onClick={() => undo.cancel(l)}>Cancel / scrap</button>
@@ -155,16 +164,16 @@ export function Release() {
   const items = useData('/overview')
   const { can } = useAuth()
   const { run, ask } = useUi()
-  const undo = useLotUndo()
+  const undo = useLotActions()
 
   async function unbarcode(x) {
     const free = x.po ? x.reserved : x.open
-    const v = await ask({
+    await ask({
+      send: (v) => api.post(`/plan/${x.id}/unbarcode`, v),
       title: `Undo barcode · ${x.sku}`,
       text: `${x.name}. ${fmt(free)} released packs are free to take back. Packs that are held, ordered or dispatched stay released. The packs go back to Packed as a new batch.`,
       fields: [{ name: 'qty', label: 'Packs', type: 'number', value: free, min: 1, max: free, step: 1 }], ok: 'Undo barcode',
     })
-    if (v) run(() => api.post(`/plan/${x.id}/unbarcode`, v))
   }
   return (
     <Loading state={state}>{(d) => {
@@ -182,9 +191,8 @@ export function Release() {
                 <tbody>{rows.map((l) => (
                   <tr key={l.no}><td>{l.no}</td><td>{l.plant}</td><td><Fg sku={l.sku} name={l.name} /></td><td className="n">{fmt(l.ready)}{l.to_return > 0 && <small>{fmt(l.to_return)} still at {l.plant}</small>}</td><td>{l.owner}</td>
                     <td><div className="row-acts">{can('produce', HOME) && l.ready > 0 && <button onClick={async () => {
-                      const v = await ask({ title: `Barcode ${l.no}`, text: `${l.name} · ${fmt(l.ready)} packs ready. Release part of it if only some are barcoded.`,
+                      await ask({ send: (v) => api.post(`/lots/${l.no}/barcode`, v), title: `Barcode ${l.no}`, text: `${l.name} · ${fmt(l.ready)} packs ready. Release part of it if only some are barcoded.`,
                         fields: [{ name: 'qty', label: 'Packs barcoded', type: 'number', value: l.ready, min: 1, max: l.ready, step: 1 }], ok: 'Release' })
-                      if (v) run(() => api.post(`/lots/${l.no}/barcode`, v))
                     }}>Barcode</button>}
                     {can('produce', HOME) && !l.received && <button className="ghost" onClick={() => undo.back(l)}>Back to {d.stages[2]}</button>}
                     {can('produce', HOME) && <button className="ghost" onClick={() => undo.cancel(l)}>Cancel / scrap</button>}</div></td></tr>

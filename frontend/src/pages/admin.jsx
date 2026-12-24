@@ -89,10 +89,14 @@ export function Activity() {
 export function Team() {
   const state = useData('/users')
   const { user: me } = useAuth()
-  const { run, ask } = useUi()
+  const { ask } = useUi()
 
   async function edit(u) {
-    const v = await ask({
+    await ask({
+      send: (v) => {
+        const body = { ...v, password: v.password || null }
+        return u ? api.put(`/users/${u.id}`, body) : api.post('/users', body)
+      },
       title: u ? `Edit ${u.name}` : 'Add a person',
       fields: [
         { name: 'name', label: 'Name', value: u?.name || '', required: true },
@@ -103,9 +107,6 @@ export function Team() {
         { name: 'active', label: 'Can sign in', type: 'checkbox', value: u ? u.active : true },
       ], ok: u ? 'Save' : 'Add',
     })
-    if (!v) return
-    const body = { ...v, password: v.password || null }
-    run(() => (u ? api.put(`/users/${u.id}`, body) : api.post('/users', body)))
   }
 
   return (
@@ -188,8 +189,7 @@ export function Settings() {
     <Loading state={state}>{(d) => {
       const s = d.settings
       const num = async (key, label, max, hint) => {
-        const v = await ask({ title: label, text: hint, fields: [{ name: key, label, type: 'number', value: s[key], min: 1, max, step: 1 }] })
-        if (v) run(() => api.put('/settings', v))
+        await ask({ send: (v) => api.put('/settings', v), title: label, text: hint, fields: [{ name: key, label, type: 'number', value: s[key], min: 1, max, step: 1 }] })
       }
       return (
         <>
@@ -207,11 +207,10 @@ export function Settings() {
             <Panel title="New month">
               <div className="set"><div className="line"><div><b>Close the month</b><p>Saves this month to Past months (downloadable as Excel), then starts a new month. Nothing in progress is lost: plant stock, material in transit, batches in production, unsold and reserved packs, holds, bookings and undispatched DMS orders carry over. The BOM stays loaded. Packs that were never started are not carried: put them in the new plan. Load and send the new plan afterwards.</p></div>
                 <button style={{ background: 'var(--bad)', color: '#fff' }} onClick={async () => {
-                  const v = await ask({ title: 'Close the month?', text: 'Planning will load and send a new plan for the next month. Type CLOSE to confirm.',
+                  await ask({ send: (v) => api.post('/cycle/close', { label: v.label }), title: 'Close the month?', text: 'Planning will load and send a new plan for the next month. Type CLOSE to confirm.',
                     fields: [{ name: 'label', label: 'Name for this month', value: new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }), required: true },
                       { name: 'word', label: 'Confirm', required: true }], ok: 'Close month', danger: true,
                     check: (x) => (x.word.trim().toUpperCase() === 'CLOSE' ? null : 'Type CLOSE to confirm.') })
-                  if (v) run(() => api.post('/cycle/close', { label: v.label }))
                 }}>Close month</button></div></div>
             </Panel>
           )}

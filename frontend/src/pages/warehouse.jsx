@@ -14,11 +14,11 @@ export function Stock() {
   const [busy, setBusy] = useState(false)
 
   async function receipt(m) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post('/materials/receipt', { plant: m.plant, key: m.key, qty: v.qty }),
       title: `Unplanned receipt · ${m.name}`, text: `${m.plant} has ${fmt(m.on_hand)} ${m.unit}. Use this for material that arrived without a request.`,
       fields: [{ name: 'qty', label: `Quantity received${m.unit ? ` (${m.unit})` : ''}`, type: 'number', min: 0.001 }], ok: 'Add to stock',
     })
-    if (v) run(() => api.post('/materials/receipt', { plant: m.plant, key: m.key, qty: v.qty }))
   }
 
   return (
@@ -71,11 +71,11 @@ function Returns() {
   if (!rows.length) return null
 
   async function receive(l) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post(`/lots/${l.no}/return`, v),
       title: `Receive ${l.no} from ${l.plant}`, text: `${l.name} · ${fmt(l.to_return)} packs still at ${l.plant}. Enter only what reached ${HOME}; the rest stays listed.`,
       fields: [{ name: 'qty', label: 'Packs received', type: 'number', value: l.to_return, min: 1, max: l.to_return, step: 1 }], ok: 'Receive',
     })
-    if (v) run(() => api.post(`/lots/${l.no}/return`, v))
   }
 
   return (
@@ -102,7 +102,12 @@ export function Inward() {
   const [match, setMatch] = useState(null)
 
   async function packing(file) {
-    const v = await ask({
+    let sent
+    const r = await ask({
+      send: (v) => {
+        sent = v
+        return api.upload(`/uploads/packing-${v.plant}?ref=${encodeURIComponent(v.ref || '')}`, file)
+      },
       title: 'Container packing list',
       text: `${file.name} · what was really loaded. Each row ships that plant's open requests oldest first; anything short gets a new request for the rest, so Planning plans from what is actually coming.`,
       fields: [
@@ -111,15 +116,19 @@ export function Inward() {
       ],
       ok: 'Load packing list',
     })
-    if (!v) return
-    await load(file, v.plant, v.ref || '')
+    matchNames(r, file, sent?.ref || '')
+  }
+
+  /** A supplier invoice with names never seen before comes back with the lines to match first. */
+  function matchNames(r, file, ref) {
+    if (r?.needs_match) setMatch({ ...r, file, ref, rows: r.lines.map((l) => ({ ...l, key: null, factor: '' })) })
   }
 
   async function load(file, plant, ref) {
     setBusy(true)
     const r = await run(() => api.upload(`/uploads/packing-${plant}?ref=${encodeURIComponent(ref)}`, file))
     setBusy(false)
-    if (r?.needs_match) setMatch({ ...r, file, ref, rows: r.lines.map((l) => ({ ...l, key: null, factor: '' })) })
+    matchNames(r, file, ref)
   }
 
   async function savedNames() {
@@ -130,11 +139,11 @@ export function Inward() {
   }
 
   async function receive(r) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post(`/requests/${r.no}/receive`, v),
       title: `Receive ${r.no}`, text: `${fmt(r.qty)} ${r.unit} ${r.name} sent to ${r.plant}. Enter what passed inspection; the rest is written off.`,
       fields: [{ name: 'qty', label: `Accepted${r.unit ? ` (${r.unit})` : ''}`, type: 'number', value: r.qty, min: 0, max: r.qty }], ok: 'Receive',
     })
-    if (v) run(() => api.post(`/requests/${r.no}/receive`, v))
   }
 
   return (
@@ -318,8 +327,7 @@ export function Dispatch() {
   const { run, ask } = useUi()
 
   async function qty(title, text, max, path) {
-    const v = await ask({ title, text, fields: [{ name: 'qty', label: 'Packs to dispatch', type: 'number', value: max, min: 1, max, step: 1 }], ok: 'Dispatch' })
-    if (v) run(() => api.post(path, v))
+    await ask({ send: (v) => api.post(path, v), title, text, fields: [{ name: 'qty', label: 'Packs to dispatch', type: 'number', value: max, min: 1, max, step: 1 }], ok: 'Dispatch' })
   }
 
   const pos = (fg.data?.items || []).filter((x) => x.po && x.reserved > 0)

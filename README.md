@@ -96,7 +96,7 @@ Plan details:
 - A blank PO (or `STOCK` / `OPEN`) means the open pool. Those packs go on sale on the DMS.
 - A line with a PO is reserved for that customer.
 
-Stock details: before the month starts, a stock file is the plant's opening stock (material already in transit stays in transit). After that it is a stock count that sets on-hand.
+Stock details: before the month starts, a stock file is the plant's opening stock (material already in transit stays in transit). After that, or once material has been received at the plant, it is a stock count that sets on-hand for the components in the file only.
 
 ### Container packing lists
 
@@ -109,10 +109,13 @@ When a container is loaded for a plant, the warehouse uploads its packing list i
 
 ### The month
 
-1. Planning loads the BOM, plant stock and the plan. The plan is a draft until Planning presses **Send plan to production**; Production cannot start batches before that. Sending (or any other work) locks the BOM and plan files.
+1. Planning loads the BOM, plant stock and the plan. The plan is a draft until Planning presses **Send plan to production**; Production cannot start batches before that. Sending locks the BOM and plan files; receipts and material requests do not, so a wrong file can still be replaced until then.
+   - **Request all** in the material plan requests every short component on the list in one step.
+   - A batch can move on in parts: the packs that move become a new batch, the rest stay.
 2. Mistakes can be undone. Production can move a batch back a stage; cancel packs from a batch (material goes back to plant stock) or scrap them (material lost, also for packs that never come back from Cosmus); and undo a barcode, which sends free released packs back to Packed. Cancelled and scrapped packs are still to make on the plan.
 3. An admin closes the month in **Admin → Settings**. The month is saved under **Past months** (download as Excel) and everything still in flight carries over: plant stock and transit, batches in production, unsold and reserved packs, holds, bookings, undispatched DMS orders and open material requests. Carried lines are marked "from <month>" and sell first on the DMS. Selling them does not lock the new month's plan.
    - Packs that were never started are not carried. Put any still needed, including the rest of a customer PO, in the new plan.
+   - The app remembers what earlier months sent against a PO. If the new plan asks for more than is left, Planning gets a warning on loading, in **Production plan** and before sending. It can still be sent, for a PO the customer raised; the higher figure then becomes the PO quantity.
    - If the new plan has a rate for a carried FG, the DMS charges that rate on the carried packs too. Planning can change a rate at any time in **Production plan**.
    - Finished orders and bookings stay visible as history.
 

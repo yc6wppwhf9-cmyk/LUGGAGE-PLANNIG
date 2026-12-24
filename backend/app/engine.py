@@ -30,6 +30,50 @@ def dms_rates(lines):
     return {x['id']: now if now and x['carried'] else valid(x['rate']) for x in lines}
 
 
+def po_history(months):
+    """{(po, sku): {total, sent}} from closed months' plan lines, oldest month first.
+    The PO quantity is what the first plan with the PO said. It grows only when a later plan was
+    knowingly sent for more than was left."""
+    out = {}
+    for lines in months:
+        now = {}
+        for l in lines:
+            if l['po']:
+                m = now.setdefault((norm(l['po']), norm(l['sku'])), {'carry': 0, 'plan': 0, 'ordered': 0, 'sent': 0})
+                if l['carried_in']:
+                    m['carry'] += l['plan']
+                else:
+                    m['plan'] += l['plan']
+                    m['ordered'] += l.get('ordered', l['plan'])
+                m['sent'] += l['dispatched']
+        for k, m in now.items():
+            h = out.get(k)
+            if not h:
+                h = out[k] = {'total': m['carry'] + m['ordered'], 'sent': 0}
+            elif m['plan']:
+                h['total'] = max(h['total'], h['sent'] + m['carry'] + m['plan'])
+            h['sent'] += m['sent']
+    return out
+
+
+def po_balance(items, history):
+    """{item id: {total, sent, carried, left, over}} for this month's lines of a PO seen in earlier months.
+    left is what this month may still plan; over is how much the plan (draft) goes beyond it."""
+    carry, plan = {}, {}
+    key = lambda x: (norm(x['po']), norm(x['sku']))
+    for x in items:
+        if x['po']:
+            d, q = (carry, x['plan']) if x['carried'] else (plan, x['draft'])
+            d[key(x)] = d.get(key(x), 0) + q
+    out = {}
+    for x in items:
+        h = history.get(key(x)) if x['po'] and not x['carried'] else None
+        if h:
+            left = max(0, h['total'] - h['sent'] - carry.get(key(x), 0))
+            out[x['id']] = {**h, 'carried': carry.get(key(x), 0), 'left': left, 'over': max(0, plan[key(x)] - left)}
+    return out
+
+
 def explode(bom_rows):
     """Break sub-assemblies (an RM INV that is itself an FG INV in the file) down to raw
     materials. Returns ({fg_key: [{key, code, name, qty}]}, {fg_key: {sku, name}}, subs)."""

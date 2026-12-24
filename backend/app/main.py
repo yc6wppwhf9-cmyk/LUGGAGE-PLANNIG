@@ -370,6 +370,21 @@ async def new_request(body: MaterialQty, user=Depends(need('request_material')))
     return ok(await S.request_material(body.plant, body.key, body.qty, user))
 
 
+class Component(BaseModel):
+    plant: str
+    key: str
+
+
+class ShortIn(BaseModel):
+    items: list[Component] = Field(min_length=1, max_length=20000)
+    draft: bool = False
+
+
+@app.post('/api/requests/short')
+async def request_short(body: ShortIn, user=Depends(need('request_material'))):
+    return ok(await S.request_short([(x.plant, x.key) for x in body.items], body.draft, user))
+
+
 @app.post('/api/requests/{no}/cancel')
 async def cancel_request(no: str, user=Depends(need('request_material'))):
     return ok(await S.cancel_request(no, user))
@@ -417,9 +432,13 @@ async def start(item_id: int, body: Start, user=Depends(need('produce'))):
     return ok(await S.start_lot(item_id, body.qty, body.eta, user))
 
 
+class MoveIn(BaseModel):
+    qty: Optional[int] = None  # empty: the whole batch
+
+
 @app.post('/api/lots/{no}/move')
-async def move(no: str, user=Depends(need('produce'))):
-    return ok(await S.move_lot(no, user))
+async def move(no: str, body: Optional[MoveIn] = None, user=Depends(need('produce'))):
+    return ok(await S.move_lot(no, user, body.qty if body else None))
 
 
 @app.post('/api/lots/{no}/return')

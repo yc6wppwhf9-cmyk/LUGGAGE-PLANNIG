@@ -182,12 +182,17 @@ async def set_meta(c, key, value):
     await c.execute(st.on_conflict_do_update(index_elements=['key'], set_={'value': st.excluded.value}))
 
 
-async def next_no(c, name, prefix, start=0):
+async def next_nos(c, name, prefix, count, start=0):
+    """The next `count` numbers of a series, taken in one step."""
     from sqlalchemy.dialects.postgresql import insert
-    st = insert(counters).values(name=name, n=1)
-    st = st.on_conflict_do_update(index_elements=['name'], set_={'n': counters.c.n + 1}).returning(counters.c.n)
+    st = insert(counters).values(name=name, n=count)
+    st = st.on_conflict_do_update(index_elements=['name'], set_={'n': counters.c.n + count}).returning(counters.c.n)
     n = (await c.execute(st)).scalar_one()
-    return f'{prefix}{n + start}'
+    return [f'{prefix}{k + start}' for k in range(n - count + 1, n + 1)]
+
+
+async def next_no(c, name, prefix, start=0):
+    return (await next_nos(c, name, prefix, 1, start))[0]
 
 
 async def log(c, who, team, msg):

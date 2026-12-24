@@ -16,7 +16,8 @@ export function Availability() {
     const opts = []
     if (x.open > 0) opts.push({ value: 'SOH', label: `Ready stock · ${fmt(x.open)} packs` })
     if (x.free_incoming > 0) opts.push({ value: 'Incoming', label: `Arriving soon · ${fmt(x.free_incoming)} packs` })
-    const v = await ask({
+    await ask({
+      send: (v) => api.post('/bookings', { ...v, item_id: Number(x.id) }),
       title: `Hold or book · ${x.sku}`, text: x.name,
       fields: [
         { name: 'source', label: 'From', options: opts, value: opts[0].value },
@@ -29,7 +30,6 @@ export function Availability() {
         return v.qty > max ? `Only ${fmt(max)} packs are available from there.` : null
       },
     })
-    if (v) run(() => api.post('/bookings', { ...v, item_id: Number(x.id) }))
   }
 
   const next = {}

@@ -6,7 +6,7 @@ from . import db as T
 from .db import get_meta, read, rows as fetch
 from .config import HOME
 from .engine import STAGES, to_return
-from .service import cycle as _cycle, expire_holds, settings as _settings, snapshot as _snapshot
+from .service import cycle as _cycle, expire_holds, po_balances, settings as _settings, snapshot as _snapshot
 
 
 async def snap():
@@ -86,7 +86,9 @@ async def overview():
 async def plan_table():
     s = await snap()
     cyc = await cycle()
-    return {'items': [item_row(s, i) for i in s.order], 'plan_sent_at': cyc.get('plan_sent_at')}
+    async with read() as c:
+        bal = await po_balances(c)
+    return {'items': [{**item_row(s, i), 'po_balance': bal.get(i)} for i in s.order], 'plan_sent_at': cyc.get('plan_sent_at')}
 
 
 async def fg_shortage(with_transit=False):
