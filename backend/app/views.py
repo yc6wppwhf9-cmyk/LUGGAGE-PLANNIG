@@ -4,8 +4,9 @@ from sqlalchemy import select
 
 from . import db as T
 from .db import get_meta, read, rows as fetch
-from .engine import STAGES
-from .service import cycle as _cycle, expire_holds, settings as _settings, snapshot as _snapshot
+from .config import HOME
+from .engine import STAGES, to_return
+from .service import cycle as _cycle, expire_holds, po_balances, settings as _settings, snapshot as _snapshot
 
 
 async def snap():
@@ -39,7 +40,7 @@ def item_row(s, i):
     return {'id': _id(i), 'priority': '↩' if x['carried'] else x['priority'], 'plant': x['plant'], 'sku': x['sku'], 'name': x['name'],
             'channel': x['channel'], 'po': x['po'], 'rate': x['rate'], 'plan': x['plan'], 'draft': x['draft'],
             'ordered': x['ordered'], 'produced': x['released'], 'in_process': s.work(i),
-            'packed': s.work(i, lambda st: st == 3), 'to_start': max(0, s.left(i)), 'can_make': s.can(i),
+            'packed': s.work(i, lambda st: st == 3), 'returning': s.returning(i), 'to_start': max(0, s.left(i)), 'can_make': s.can(i),
             'limited_by': s.limited_by(i), 'open': x['open'], 'reserved': x['reserved'], 'held': s.held(i),
             'free_incoming': max(0, s.free(i)), 'to_ship': s.to_ship(i), 'dispatched': s.shipped(i),
             'started': x['plan'] - s.left(i), 'scrapped': x['scrapped'], 'carried': x['carried']}
@@ -85,7 +86,9 @@ async def overview():
 async def plan_table():
     s = await snap()
     cyc = await cycle()
-    return {'items': [item_row(s, i) for i in s.order], 'plan_sent_at': cyc.get('plan_sent_at')}
+    async with read() as c:
+        bal = await po_balances(c)
+    return {'items': [{**item_row(s, i), 'po_balance': bal.get(i)} for i in s.order], 'plan_sent_at': cyc.get('plan_sent_at')}
 
 
 async def fg_shortage(with_transit=False):
@@ -121,6 +124,7 @@ async def lots():
             continue
         out.append({'no': l['no'], 'item_id': _id(l['item_id']), 'sku': x['sku'], 'name': x['name'], 'plant': l['plant'],
                     'qty': l['qty'], 'stage': l['stage'], 'stage_name': STAGES[l['stage']], 'eta': l['eta'],
+                    'received': l['received'], 'to_return': to_return(l), 'ready': l['qty'] - to_return(l) if l['stage'] == 3 else 0,
                     'goes_to': x['po'] or 'DMS open pool', 'owner': (x['channel'] + ' · ' + x['po']) if x['po'] else 'Open pool'})
     return {'stages': STAGES, 'rows': out}
 
@@ -130,15 +134,18 @@ async def finished_goods():
     rows = [item_row(s, i) for i in s.order]
     return {'kpis': {'open': sum(r['open'] for r in rows), 'held': sum(r['held'] for r in rows),
                      'reserved': sum(r['reserved'] for r in rows), 'to_ship': sum(r['to_ship'] for r in rows),
-                     'packed': sum(r['packed'] for r in rows)}, 'items': rows}
+                     'packed': sum(r['packed'] - r['returning'] for r in rows),
+                     'returning': sum(r['returning'] for r in rows)}, 'items': rows}
 
 
 async def bookings():
     s = await snap()
+    async with read() as c:  # every month's bookings, not only the live ones
+        bs = await fetch(c, select(T.bookings).order_by(T.bookings.c.id.desc()))
     out = []
-    for b in sorted(s.bookings, key=lambda b: b['created_at'], reverse=True):
+    for b in bs:
         x = s.items.get(b['item_id'], {})
-        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'sku': b['sku'], 'name': x.get('name', ''),
+        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'sku': b['sku'], 'name': x.get('name') or b['name'] or '',
                     'customer': b['customer'], 'source': b['source'], 'type': b['type'], 'qty': b['qty'],
                     'allocated': b['allocated'], 'sent': b.get('sent', 0), 'state': b['state'],
                     'expires_at': b.get('expires_at'), 'created_at': b['created_at'], 'distributor': b.get('distributor')})
@@ -202,13 +209,21 @@ async def dashboard():
     if late:
         alerts.append({'level': 'bad', 'title': f'{len(late)} batch{"es" if len(late) > 1 else ""} overdue',
                        'detail': ', '.join(l['no'] for l in late[:5]), 'go': '/production/wip'})
-    packed = [l for l in s.lots if l['stage'] == 3]
+    back = [l for l in s.lots if to_return(l)]
+    if back:
+        alerts.append({'level': 'warn', 'title': f'{sum(to_return(l) for l in back)} finished packs still at {" and ".join(sorted({l["plant"] for l in back}))}',
+                       'detail': f'Receive them at {HOME} to put them on sale: ' + ', '.join(l['no'] for l in back[:5]), 'go': '/warehouse/inward'})
+    packed = [l for l in s.lots if l['stage'] == 3 and l['qty'] > to_return(l)]
     if packed:
         alerts.append({'level': 'warn', 'title': f'{len(packed)} packed batch{"es" if len(packed) > 1 else ""} waiting for barcode',
-                       'detail': f'{sum(l["qty"] for l in packed)} packs', 'go': '/production/release'})
+                       'detail': f'{sum(l["qty"] - to_return(l) for l in packed)} packs', 'go': '/production/release'})
     st = await settings()
     if not st['sync_on']:
         alerts.append({'level': 'bad', 'title': 'DMS sync is paused', 'detail': 'Distributors cannot order or book luggage', 'go': '/admin/settings'})
+    norate = [k['sku'] for k in s.dms_skus() if not k['orderable'] and k['open'] and k['sku'] not in st['hidden_skus']]
+    if norate:
+        alerts.append({'level': 'bad', 'title': f'{len(norate)} SKU{"s" if len(norate) > 1 else ""} in stock without one clear rate',
+                       'detail': 'Distributors cannot order until Planning sets one rate: ' + ', '.join(norate[:5]), 'go': '/planning/plan'})
     # this month's plan and production leave out stock carried over from last month
     plan = sum(x['plan'] for x in rows if not x['carried'])
     shipped = sum(x['dispatched'] for x in rows)

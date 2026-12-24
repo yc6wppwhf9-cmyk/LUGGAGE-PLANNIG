@@ -59,6 +59,10 @@ The first start creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. That on
 | viewer | look only |
 | admin | everything, plus team, settings and closing the month |
 
+Warehouse and Production people can be set to one plant (**Admin → Team → Plant**). They then see both plants but change only their own: stock counts, material and batches. Barcoding and dispatch happen at B15. Set people who record both B15 and Cosmus, or ship from the central store, to **Both**. Planning, Sales and Admin always work across both.
+
+After 10 wrong passwords for an email, sign-in for it pauses for up to 15 minutes. An admin can end that at once by setting a new password.
+
 ## 3. Web app (`frontend/`)
 
 ```bash
@@ -92,7 +96,7 @@ Plan details:
 - A blank PO (or `STOCK` / `OPEN`) means the open pool. Those packs go on sale on the DMS.
 - A line with a PO is reserved for that customer.
 
-Stock details: before the month starts, a stock file is the plant's opening stock (material already in transit stays in transit). After that it is a stock count that sets on-hand.
+Stock details: before the month starts, a stock file is the plant's opening stock (material already in transit stays in transit). After that, or once material has been received at the plant, it is a stock count that sets on-hand for the components in the file only.
 
 ### Container packing lists
 
@@ -105,9 +109,22 @@ When a container is loaded for a plant, the warehouse uploads its packing list i
 
 ### The month
 
-1. Planning loads the BOM, plant stock and the plan. The plan is a draft until Planning presses **Send plan to production**; Production cannot start batches before that. Sending (or any other work) locks the BOM and plan files.
-2. Mistakes can be undone. Production can move a batch back a stage; cancel packs from a batch (material goes back to plant stock) or scrap them (material lost); and undo a barcode, which sends free released packs back to Packed. Cancelled and scrapped packs are still to make on the plan.
+1. Planning loads the BOM, plant stock and the plan. The plan is a draft until Planning presses **Send plan to production**; Production cannot start batches before that. Sending locks the BOM and plan files; receipts and material requests do not, so a wrong file can still be replaced until then.
+   - **Request all** in the material plan requests every short component on the list in one step.
+   - A batch can move on in parts: the packs that move become a new batch, the rest stay.
+2. Mistakes can be undone. Production can move a batch back a stage; cancel packs from a batch (material goes back to plant stock) or scrap them (material lost, also for packs that never come back from Cosmus); and undo a barcode, which sends free released packs back to Packed. Cancelled and scrapped packs are still to make on the plan.
 3. An admin closes the month in **Admin → Settings**. The month is saved under **Past months** (download as Excel) and everything still in flight carries over: plant stock and transit, batches in production, unsold and reserved packs, holds, bookings, undispatched DMS orders and open material requests. Carried lines are marked "from <month>" and sell first on the DMS. Selling them does not lock the new month's plan.
+   - Packs that were never started are not carried. Put any still needed, including the rest of a customer PO, in the new plan.
+   - The app remembers what earlier months sent against a PO. If the new plan asks for more than is left, Planning gets a warning on loading, in **Production plan** and before sending. It can still be sent, for a PO the customer raised; the higher figure then becomes the PO quantity.
+   - If the new plan has a rate for a carried FG, the DMS charges that rate on the carried packs too. Planning can change a rate at any time in **Production plan**.
+   - Finished orders and bookings stay visible as history.
+
+### Cosmus (job worker)
+
+Cosmus makes packs for us; our own people record its stock and batches. When a Cosmus batch is packed, its packs still have to come back:
+
+1. **Warehouse → Material inward → Finished packs coming back**: receive what reached B15. Part of a batch is fine; the rest stays listed as still at Cosmus.
+2. **Production → Barcode & release**: barcode the received packs. Only then do they fill bookings or go on sale on the DMS. Until then the DMS shows them as arriving soon.
 
 ## 5. DMS integration
 
@@ -115,11 +132,12 @@ Every call sends the header `X-Luggage-Key: <DMS_KEY>`.
 
 | Call | Purpose |
 |---|---|
-| `GET /api/dms/stock` | `{version, at, sync_on, min_order, skus:[{sku, name, rate, open, incoming, next_ready}]}`. "Ready stock" = `open`, "Arriving soon" = `incoming`. Poll it, or reload when `version` changes. |
-| `POST /api/dms/orders` `{sku, qty, distributor, ref}` | Places an order from ready stock. Send the DMS order id as `ref`: a retry with the same `ref` returns the same order and never doubles. |
+| `GET /api/dms/stock` | `{version, at, sync_on, min_order, skus:[{sku, name, rate, orderable, open, incoming, next_ready}]}`. "Ready stock" = `open`, "Arriving soon" = `incoming`. Poll it, or reload when `version` changes. `orderable` is false while the rate is missing, or differs between this month's lines of the SKU: orders are refused until Planning sets one rate in Production plan. |
+| `POST /api/dms/orders` `{sku, qty, distributor, ref}` | Places an order from ready stock. Send the DMS order id as `ref`: a retry with the same `ref` returns the same order and never doubles. The same `ref` with a different SKU, quantity or distributor is refused (HTTP 400). |
 | `POST /api/dms/orders/{no}/cancel?distributor=` | Cancels while still processing. Packs go back on sale. |
 | `GET /api/dms/orders?distributor=` | The distributor's luggage orders and their status. |
-| `POST /api/dms/bookings` `{sku, qty, distributor}` | Pre-books incoming stock. It fills automatically, oldest first, as packs are barcoded. |
+| `POST /api/dms/bookings` `{sku, qty, distributor, ref}` | Pre-books incoming stock. It fills automatically, oldest first, as packs are barcoded. Always send `ref`: it works as for orders, and without it a retry books twice. |
+| `POST /api/dms/bookings/{no}/cancel?distributor=` | Cancels the distributor's own pre-booking (`distributor` is required). Packs not yet sent go back on sale. |
 | `GET /api/dms/bookings?distributor=` | The distributor's pre-bookings. |
 
 On the DMS side, luggage SKUs should come from `/api/dms/stock` instead of the ERP stock import.

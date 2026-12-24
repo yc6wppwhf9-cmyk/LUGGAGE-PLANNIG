@@ -4,6 +4,8 @@ import { api } from './api'
 // ------------------------------------------------------------------ formatting
 
 const nf = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 })
+/** Finished goods are barcoded, stored and dispatched here; Cosmus is a job worker and sends its packs back. */
+export const HOME = 'B15'
 export const fmt = (n) => (n === null || n === undefined || n === '' ? '—' : nf.format(Number(n)))
 export const money = (n) => (n === null || n === undefined ? '—' : '₹' + new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(n))
 export const pct = (a, b) => (b ? Math.min(100, Math.round((a / b) * 100)) : 0)
@@ -107,7 +109,9 @@ export function UiProvider({ children }) {
     timer.current = setTimeout(() => setToast(null), bad ? 9000 : 4000)
   }, [])
 
-  /** ask({title, text, fields:[{name,label,type,value,min,max,step,options,hint}], ok, danger}) -> values or null */
+  /** ask({title, text, fields:[{name,label,type,value,min,max,step,options,hint}], ok, danger, send}) -> values or null.
+   *  With send(values) the dialog calls the server itself and resolves to the server's answer. If the server
+   *  refuses, the dialog stays open with the reason and everything typed. */
   const ask = useCallback((opts) => new Promise((resolve) => setDialog({ ...opts, resolve })), [])
 
   /** run(promiseFactory): shows the server's message, refreshes every screen, surfaces errors */
@@ -126,7 +130,7 @@ export function UiProvider({ children }) {
   return (
     <Ui.Provider value={{ say, ask, run }}>
       {children}
-      {dialog && <Dialog {...dialog} close={(v) => { dialog.resolve(v); setDialog(null) }} />}
+      {dialog && <Dialog {...dialog} done={(r) => { if (r?.message) say(r.message); bump() }} close={(v) => { dialog.resolve(v); setDialog(null) }} />}
       {toast && <div className={'toast' + (toast.bad ? ' bad' : '')} role="status" onClick={() => setToast(null)}>{toast.msg}</div>}
     </Ui.Provider>
   )
@@ -134,7 +138,7 @@ export function UiProvider({ children }) {
 
 export const useUi = () => useContext(Ui)
 
-function Dialog({ title, text, fields = [], ok = 'Save', danger, check, close }) {
+function Dialog({ title, text, fields = [], ok = 'Save', danger, check, send, done, close }) {
   const [vals, setVals] = useState(() => Object.fromEntries(fields.map((f) => [f.name, f.value ?? (f.type === 'checkbox' ? false : '')])))
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -165,7 +169,17 @@ function Dialog({ title, text, fields = [], ok = 'Save', danger, check, close })
       setBusy(false)
       if (problem) return setErr(problem)
     }
-    close(out)
+    if (!send) return close(out)
+    setErr('')
+    setBusy(true)
+    try {
+      const r = await send(out)
+      done(r)
+      close(r || out)
+    } catch (x) {
+      setErr(x.message)
+      setBusy(false)
+    }
   }
 
   return (
@@ -194,7 +208,7 @@ function Dialog({ title, text, fields = [], ok = 'Save', danger, check, close })
             )}
           </label>
         ))}
-        {err && <p className="err">{err}</p>}
+        {err && <p className="err" role="alert">{err}</p>}
         <div className="foot">
           <button type="button" className="ghost" onClick={() => close(null)} disabled={busy}>Cancel</button>
           <button type="submit" disabled={busy} style={danger ? { background: 'var(--bad)', color: '#fff' } : undefined}>{ok}</button>

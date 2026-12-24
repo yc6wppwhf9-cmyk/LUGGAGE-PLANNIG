@@ -11,9 +11,9 @@ import {
 const INPUTS = [
   { key: 'bom', kind: 'bom', tpl: 'bom', title: 'Bill of materials', can: 'upload_plan',
     text: 'FG INV · ITEM_NAME · RM INV · DEPARTMENT · COMPONENT NAME · COMPONENT_QUANTITY. Every sheet is read; BASIC, BARCODE and MAKING rows are skipped.' },
-  { key: 'stock_B15', kind: 'stock-B15', tpl: 'stock', title: 'B15 stock', can: 'upload_stock',
+  { key: 'stock_B15', plant: 'B15', kind: 'stock-B15', tpl: 'stock', title: 'B15 stock', can: 'upload_stock',
     text: 'Component Code · Component · Unit · Available. Before the month starts this is opening stock; after, it is a stock count.' },
-  { key: 'stock_Cosmus', kind: 'stock-Cosmus', tpl: 'stock', title: 'Cosmus stock', can: 'upload_stock',
+  { key: 'stock_Cosmus', plant: 'Cosmus', kind: 'stock-Cosmus', tpl: 'stock', title: 'Cosmus stock', can: 'upload_stock',
     text: 'Same format as B15. Only components the plan uses are tracked.' },
   { key: 'plan', kind: 'plan', tpl: 'plan', title: 'Production plan', can: 'upload_plan',
     text: 'Plant · FG INV · Planned packs, optional Channel · PO · Rate. Lines without a PO go to the DMS open pool.' },
@@ -48,7 +48,7 @@ export function Inputs() {
           ]} />
           <Panel title="Files for this month" acts={d.started ? <Pill tone="warn">Month in progress</Pill> : <Pill>Not started</Pill>}
             note={d.started
-              ? 'Work has started, so the BOM and plan are locked. Stock files now count as stock checks. At month end an admin closes the month in Admin → Settings.'
+              ? 'The plan is with Production, so the BOM and plan are locked. Stock files now count as stock checks. At month end an admin closes the month in Admin → Settings.'
               : `Load in this order: BOM → stock → plan, then send the plan to Production from the Production plan page. Loading a new BOM clears the plan.${d.carried_from ? ` Stock and work carried over from ${d.carried_from} stay.` : ''}`}>
             <div className="imports">
               {INPUTS.map((inp) => {
@@ -62,7 +62,7 @@ export function Inputs() {
                     </div>
                     {info ? <small>✓ {info.file} · {fmt(info.rows)} rows · {when(info.at)} by {info.by}</small> : <small>Not loaded yet</small>}
                     <div className="acts">
-                      {can(inp.can) && (
+                      {can(inp.can, inp.plant) && (
                         <Upload label={busy === inp.key ? 'Reading…' : info ? 'Replace' : 'Upload'} disabled={locked || !!busy}
                           onFile={(f) => send(inp, f)} />
                       )}
@@ -106,11 +106,19 @@ export function Plan() {
   const [plant, setPlant] = useState('All')
 
   async function editDraft(x) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post(`/plan/${x.id}/draft`, v),
       title: `Monthly plan · ${x.sku}`, text: `${x.name}. Already started: ${fmt(x.started)} packs${x.po ? ` · PO quantity ${fmt(x.ordered)}` : ''}.`,
       fields: [{ name: 'qty', label: 'Planned packs', type: 'number', value: x.draft, min: Math.max(1, x.started), max: x.po ? x.ordered : 100000, step: 1 }],
     })
-    if (v) run(() => api.post(`/plan/${x.id}/draft`, v))
+  }
+
+  async function editRate(x) {
+    await ask({
+      send: (v) => api.post(`/plan/${x.id}/rate`, v),
+      title: `Rate · ${x.sku}`, text: x.po ? `${x.name}. Applies to ${x.po}.` : `${x.name}. Applies to every open-pool line of this FG: it is the price on the DMS.`,
+      fields: [{ name: 'rate', label: 'Rate (₹ per pack)', type: 'number', value: x.rate || '', min: 0.01 }],
+    })
   }
 
   return (
@@ -119,6 +127,8 @@ export function Plan() {
       const changed = d.items.filter((x) => x.draft !== x.plan)
       const fresh = d.items.some((x) => !x.carried)
       const unsent = fresh && !d.plan_sent_at
+      const over = [...new Map(d.items.filter((x) => x.po_balance?.over).map((x) => [`${x.po} ${x.sku}`, x])).values()]
+      const overText = over.length ? ` Check first: ${over.slice(0, 5).map((x) => `${x.po} ${x.sku} is ${fmt(x.po_balance.over)} packs above what is left on the PO`).join('; ')}${over.length > 5 ? ` and ${over.length - 5} more` : ''}.` : ''
       const tot = (k) => rows.reduce((a, x) => a + (k === 'dispatched' || !x.carried ? x[k] : 0), 0)  // carried lines are last month's stock
       return (
         <>
@@ -126,9 +136,9 @@ export function Plan() {
             {can('send_plan') && (
               <button disabled={!unsent && !changed.length} onClick={async () => {
                 const text = unsent
-                  ? 'Production can start batches once the plan is sent. The BOM and plan files lock when work starts.'
+                  ? 'Production can start batches once the plan is sent. The BOM and plan files then lock until the month is closed.'
                   : `${changed.length} line${changed.length > 1 ? 's' : ''} changed. Production will work to the new quantities.`
-                if (await ask({ title: unsent ? 'Send the plan to Production?' : 'Send the revised plan?', text, ok: 'Send to production' }))
+                if (await ask({ title: unsent ? 'Send the plan to Production?' : 'Send the revised plan?', text: text + overText, ok: over.length ? 'Send anyway' : 'Send to production' }))
                   run(() => api.post('/plan/send'))
               }}>{unsent ? 'Send plan to production' : changed.length ? `Send ${changed.length} change${changed.length > 1 ? 's' : ''} to production` : 'Plan is up to date'}</button>
             )}
@@ -139,6 +149,17 @@ export function Plan() {
             { label: 'Produced', value: fmt(tot('produced')) },
             { label: 'Dispatched', value: fmt(tot('dispatched')), meter: pct(tot('dispatched'), tot('plan')), sub: `${pct(tot('dispatched'), tot('plan'))}% complete` },
           ]} />
+          {over.length > 0 && (
+            <Panel title={`Check PO quantity · ${over.length}`} note="Earlier months already sent or made part of these POs. Click the plan figure to lower it. If the customer raised the PO, send the plan as it is.">
+              <div className="scroll"><table>
+                <thead><tr><th>PO</th><th>FG INV</th><th className="n">PO quantity</th><th className="n">Sent before</th><th className="n">Carried over</th><th className="n">Left</th><th className="n">Plan is over by</th></tr></thead>
+                <tbody>{over.map((x) => { const b = x.po_balance; return (
+                  <tr key={x.id}><td>{x.po}</td><td><Fg sku={x.sku} name={x.name} /></td><td className="n">{fmt(b.total)}</td><td className="n">{fmt(b.sent)}</td>
+                    <td className="n">{fmt(b.carried)}</td><td className="n">{fmt(b.left)}</td><td className="n" style={{ color: 'var(--bad)', fontWeight: 600 }}>{fmt(b.over)}</td></tr>
+                ) })}</tbody>
+              </table></div>
+            </Panel>
+          )}
           <Panel title={`${rows.length} FG lines`} acts={<><Chips value={plant} options={['All', 'B15', 'Cosmus']} onChange={setPlant} /><Search value={q} onChange={setQ} placeholder="FG, name or PO" /></>}
             note={d.plan_sent_at ? `Plan last sent ${when(d.plan_sent_at)}.` : fresh ? 'Not sent to Production yet.' : null}>
             {rows.length ? (
@@ -148,8 +169,8 @@ export function Plan() {
                 <tbody>{rows.map((x) => (
                   <tr key={x.id}>
                     <td>{x.priority}</td><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td>
-                    <td>{x.channel || '—'}<small>{x.po || 'Open pool (DMS)'}</small></td>
-                    <td className="n">{money(x.rate)}</td>
+                    <td>{x.channel || '—'}<small>{x.po || 'Open pool (DMS)'}</small>{x.po_balance && <small style={x.po_balance.over ? { color: 'var(--bad)' } : undefined} title={`${fmt(x.po_balance.sent)} sent in earlier months, ${fmt(x.po_balance.carried)} carried over`}>{fmt(x.po_balance.left)} left of {fmt(x.po_balance.total)}</small>}</td>
+                    <td className="n">{can('send_plan') ? <button className="link" onClick={() => editRate(x)} title="Change the rate">{x.rate ? money(x.rate) : 'Set rate'}</button> : money(x.rate)}</td>
                     <td className="n">
                       {can('send_plan') && !x.carried ? <button className="link" onClick={() => editDraft(x)} title="Change the plan">{fmt(x.draft)}</button> : fmt(x.plan)}
                       {x.draft !== x.plan && <small>was {fmt(x.plan)}</small>}
@@ -244,12 +265,21 @@ export function Materials() {
   const [q, setQ] = useState('')
 
   async function request(m) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post('/requests', { plant: m.plant, key: m.key, qty: v.qty }),
       title: `Request ${m.name}`, text: `${m.plant} · needs ${fmt(m.need)} ${m.unit}, has ${fmt(m.on_hand)}, ${fmt(m.in_transit)} in transit, ${fmt(m.requested)} already requested.`,
       fields: [{ name: 'qty', label: `Quantity${m.unit ? ` (${m.unit})` : ''}`, type: 'number', value: m.short || '', min: 0.001 }],
       ok: 'Send to warehouse',
     })
-    if (v) run(() => api.post('/requests', { plant: m.plant, key: m.key, qty: v.qty }))
+  }
+
+  async function requestAll(list) {
+    await ask({
+      send: () => api.post('/requests/short', { draft, items: list.map((m) => ({ plant: m.plant, key: m.key })) }),
+      title: `Request ${list.length} component${list.length > 1 ? 's' : ''}?`,
+      text: `Sends the warehouse one request per component for the full short quantity: ${list.slice(0, 5).map((m) => `${m.name} ${fmt(m.short)} ${m.unit} (${m.plant})`).join(', ')}${list.length > 5 ? ` and ${list.length - 5} more` : ''}.`,
+      ok: 'Send to warehouse',
+    })
   }
 
   const open = (reqs.data?.rows || []).filter((r) => r.status === 'Requested')
@@ -258,6 +288,7 @@ export function Materials() {
     <Loading state={state}>{(d) => {
       const counts = Object.fromEntries(STATUSES.map((s) => [s, d.rows.filter((r) => (s === 'All' || r.status === s) && (plant === 'All' || r.plant === plant)).length]))
       const rows = d.rows.filter((r) => (status === 'All' || r.status === status) && (plant === 'All' || r.plant === plant) && contains(q, r.name, r.code))
+      const short = rows.filter((r) => r.short > 0)
       const text = ['Plant\tCode\tComponent\tUnit\tNeed\tOn hand\tIn transit\tRequested\tShort\tStatus']
         .concat(rows.map((r) => [r.plant, r.code, r.name, r.unit, r.need, r.on_hand, r.in_transit, r.requested, r.short, r.status].join('\t'))).join('\n')
       return (
@@ -274,6 +305,7 @@ export function Materials() {
           <Panel title="Components" acts={<>
             <Chips value={plant} options={['All', 'B15', 'Cosmus']} onChange={setPlant} />
             <Search value={q} onChange={setQ} placeholder="Component or code" />
+            {can('request_material') && short.length > 1 && <button onClick={() => requestAll(short)}>Request all {fmt(short.length)}</button>}
             <button className="alt" disabled={!rows.length} onClick={() => copy(text, say)}>Copy</button>
           </>}>
             <div style={{ padding: '12px 20px 0' }}>

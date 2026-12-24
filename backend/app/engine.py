@@ -2,13 +2,15 @@
 
 Terms
   item      one plan line group: plant + FG + channel + PO
-  lot       a production batch of an item (stage 0..3; 3 = packed, waiting for barcode)
+  lot       a production batch of an item (stage 0..3; 3 = packed, waiting for barcode;
+            a job worker's packs must first be received back)
   released  packs barcoded and released from production
   open      released packs on sale to distributors (open pool lines only)
   reserved  released packs held for the line's customer PO
 """
 import math
 
+from .config import JOB_WORKERS
 from .errors import UserError
 from .parsing import norm
 
@@ -17,6 +19,59 @@ STAGES = ['Shell moulding', 'Assembly', 'Packing', 'Packed']
 
 def rnd(n):
     return round(n + 0.0, 6)
+
+
+def dms_rates(lines):
+    """{line id: rate the DMS charges} for one SKU's open-pool lines, None where no valid rate is set.
+    This month's rate also applies to stock carried over from earlier months."""
+    def valid(r):
+        return r if r is not None and math.isfinite(r) and r > 0 else None
+    now = next((valid(x['rate']) for x in lines if not x['carried'] and valid(x['rate'])), None)
+    return {x['id']: now if now and x['carried'] else valid(x['rate']) for x in lines}
+
+
+def po_history(months):
+    """{(po, sku): {total, sent}} from closed months' plan lines, oldest month first.
+    The PO quantity is what the first plan with the PO said. It grows only when a later plan was
+    knowingly sent for more than was left."""
+    out = {}
+    for lines in months:
+        now = {}
+        for l in lines:
+            if l['po']:
+                m = now.setdefault((norm(l['po']), norm(l['sku'])), {'carry': 0, 'plan': 0, 'ordered': 0, 'sent': 0})
+                if l['carried_in']:
+                    m['carry'] += l['plan']
+                else:
+                    m['plan'] += l['plan']
+                    m['ordered'] += l.get('ordered', l['plan'])
+                m['sent'] += l['dispatched']
+        for k, m in now.items():
+            h = out.get(k)
+            if not h:
+                h = out[k] = {'total': m['carry'] + m['ordered'], 'sent': 0}
+            elif m['plan']:
+                h['total'] = max(h['total'], h['sent'] + m['carry'] + m['plan'])
+            h['sent'] += m['sent']
+    return out
+
+
+def po_balance(items, history):
+    """{item id: {total, sent, carried, left, over}} for this month's lines of a PO seen in earlier months.
+    left is what this month may still plan; over is how much the plan (draft) goes beyond it."""
+    carry, plan = {}, {}
+    key = lambda x: (norm(x['po']), norm(x['sku']))
+    for x in items:
+        if x['po']:
+            d, q = (carry, x['plan']) if x['carried'] else (plan, x['draft'])
+            d[key(x)] = d.get(key(x), 0) + q
+    out = {}
+    for x in items:
+        h = history.get(key(x)) if x['po'] and not x['carried'] else None
+        if h:
+            left = max(0, h['total'] - h['sent'] - carry.get(key(x), 0))
+            out[x['id']] = {**h, 'carried': carry.get(key(x), 0), 'left': left, 'over': max(0, plan[key(x)] - left)}
+    return out
 
 
 def explode(bom_rows):
@@ -108,6 +163,11 @@ def coverage_at_import(plan_rows, boms, stock):
     return {'planned': sum(r['q'] for r in plan_rows), 'buildable': made}
 
 
+def to_return(lot):
+    """Packed at the job worker and not back yet: these cannot be barcoded or sold."""
+    return lot['qty'] - lot['received'] if lot['stage'] == 3 and lot['plant'] in JOB_WORKERS else 0
+
+
 class Snapshot:
     """Everything needed to answer 'where do we stand', loaded once per request."""
 
@@ -120,6 +180,9 @@ class Snapshot:
     # --- packs
     def work(self, i, stage=None):
         return sum(l['qty'] for l in self.lots if l['item_id'] == i and (stage is None or stage(l['stage'])))
+
+    def returning(self, i):
+        return sum(to_return(l) for l in self.lots if l['item_id'] == i)
 
     def left(self, i):
         x = self.items[i]
@@ -224,19 +287,23 @@ class Snapshot:
 
     def dms_skus(self):
         """What distributors see: open stock and free incoming per FG, open-pool lines only."""
-        m = {}
+        m, lines = {}, {}
         for i in self.order:
             x = self.items[i]
             if x['po']:
                 continue
-            rate = x['rate'] if x['rate'] is None or math.isfinite(x['rate']) else None
-            s = m.setdefault(x['sku'], {'sku': x['sku'], 'name': x['name'], 'rate': rate, 'open': 0,
+            lines.setdefault(x['sku'], []).append(x)
+            s = m.setdefault(x['sku'], {'sku': x['sku'], 'name': x['name'], 'rate': None, 'open': 0,
                                         'incoming': 0, 'next_ready': None})
             s['open'] += x['open']
             s['incoming'] += max(0, self.free(i))
-            if s['rate'] is None:
-                s['rate'] = rate
             for l in self.lots:
                 if l['item_id'] == i and (not s['next_ready'] or l['eta'] < s['next_ready']):
                     s['next_ready'] = l['eta']
+        for k, s in m.items():
+            rates = dms_rates(lines[k])
+            s['rate'] = next((r for r in rates.values() if r), None)
+            # what can be ordered now, or later when nothing is open yet, must have one clear rate
+            sells = [x['id'] for x in lines[k] if x['open']] or list(rates)
+            s['orderable'] = len({rates[i] for i in sells}) == 1 and rates[sells[0]] is not None
         return list(m.values())

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api, templateUrl } from '../api'
 import { useAuth } from '../auth'
-import { Chips, Empty, Fg, Head, Kpis, Loading, Panel, Pill, Search, Upload, contains, fmt, useData, useUi, when } from '../ui'
+import { Chips, Empty, Fg, HOME, Head, Kpis, Loading, Panel, Pill, Search, Upload, contains, fmt, useData, useUi, when } from '../ui'
 
 // ------------------------------------------------------------------ plant stock
 
@@ -14,11 +14,11 @@ export function Stock() {
   const [busy, setBusy] = useState(false)
 
   async function receipt(m) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post('/materials/receipt', { plant: m.plant, key: m.key, qty: v.qty }),
       title: `Unplanned receipt · ${m.name}`, text: `${m.plant} has ${fmt(m.on_hand)} ${m.unit}. Use this for material that arrived without a request.`,
       fields: [{ name: 'qty', label: `Quantity received${m.unit ? ` (${m.unit})` : ''}`, type: 'number', min: 0.001 }], ok: 'Add to stock',
     })
-    if (v) run(() => api.post('/materials/receipt', { plant: m.plant, key: m.key, qty: v.qty }))
   }
 
   return (
@@ -38,7 +38,7 @@ export function Stock() {
           ]} />
           <Panel title="Components" acts={<>
             <Search value={q} onChange={setQ} placeholder="Component or code" />
-            {can('upload_stock') && <Upload label={busy ? 'Reading…' : `Upload ${plant} stock count`} disabled={busy}
+            {can('upload_stock', plant) && <Upload label={busy ? 'Reading…' : `Upload ${plant} stock count`} disabled={busy}
               onFile={async (f) => { setBusy(true); await run(() => api.upload(`/uploads/stock-${plant}`, f)); setBusy(false) }} />}
             <a href={templateUrl('stock')}><button type="button" className="alt">Template</button></a>
           </>} note="A stock count sets on-hand for each component in the file. Components not in the file keep their figure.">
@@ -49,7 +49,7 @@ export function Stock() {
                   <tr key={m.key}><td><b>{m.name}</b><small>{m.code || '—'}</small></td><td>{m.unit || '—'}</td>
                     <td className="n" style={m.on_hand < 0 ? { color: 'var(--bad)' } : undefined}>{fmt(m.on_hand)}</td>
                     <td className="n">{fmt(m.in_transit)}</td><td className="n">{fmt(m.need)}</td><td><Pill>{m.status}</Pill></td>
-                    <td><div className="row-acts">{can('move_material') && <button className="alt" onClick={() => receipt(m)}>Receipt</button>}</div></td></tr>
+                    <td><div className="row-acts">{can('move_material', m.plant) && <button className="alt" onClick={() => receipt(m)}>Receipt</button>}</div></td></tr>
                 ))}</tbody>
               </table></div>
             ) : <Empty>{all.length ? 'Nothing matches.' : `No stock loaded for ${plant} yet.`}</Empty>}
@@ -63,6 +63,35 @@ export function Stock() {
 
 // ------------------------------------------------------------------ material inward
 
+function Returns() {
+  const state = useData('/lots')
+  const { can } = useAuth()
+  const { run, ask } = useUi()
+  const rows = (state.data?.rows || []).filter((l) => l.to_return > 0)
+  if (!rows.length) return null
+
+  async function receive(l) {
+    await ask({
+      send: (v) => api.post(`/lots/${l.no}/return`, v),
+      title: `Receive ${l.no} from ${l.plant}`, text: `${l.name} · ${fmt(l.to_return)} packs still at ${l.plant}. Enter only what reached ${HOME}; the rest stays listed.`,
+      fields: [{ name: 'qty', label: 'Packs received', type: 'number', value: l.to_return, min: 1, max: l.to_return, step: 1 }], ok: 'Receive',
+    })
+  }
+
+  return (
+    <Panel title="Finished packs coming back" note={`Packs go on sale only after they are received at ${HOME} and barcoded.`}>
+      <div className="scroll"><table>
+        <thead><tr><th>Batch</th><th>From</th><th>FG INV</th><th>Goes to</th><th className="n">Still there</th><th className="n">Received, not barcoded</th><th /></tr></thead>
+        <tbody>{rows.map((l) => (
+          <tr key={l.no}><td>{l.no}</td><td>{l.plant}</td><td><Fg sku={l.sku} name={l.name} /></td><td>{l.owner}</td>
+            <td className="n"><b>{fmt(l.to_return)}</b></td><td className="n">{fmt(l.ready)}</td>
+            <td><div className="row-acts">{can('move_material', HOME) && <button onClick={() => receive(l)}>Receive</button>}</div></td></tr>
+        ))}</tbody>
+      </table></div>
+    </Panel>
+  )
+}
+
 export function Inward() {
   const state = useData('/requests')
   const { can, user } = useAuth()
@@ -73,24 +102,33 @@ export function Inward() {
   const [match, setMatch] = useState(null)
 
   async function packing(file) {
-    const v = await ask({
+    let sent
+    const r = await ask({
+      send: (v) => {
+        sent = v
+        return api.upload(`/uploads/packing-${v.plant}?ref=${encodeURIComponent(v.ref || '')}`, file)
+      },
       title: 'Container packing list',
       text: `${file.name} · what was really loaded. Each row ships that plant's open requests oldest first; anything short gets a new request for the rest, so Planning plans from what is actually coming.`,
       fields: [
-        { name: 'plant', label: 'Going to', options: ['B15', 'Cosmus'], value: user.plant === 'Cosmus' ? 'Cosmus' : 'B15' },
+        { name: 'plant', label: 'Going to', options: ['B15', 'Cosmus'].filter((p) => can('move_material', p)), value: user.plant === 'Cosmus' ? 'Cosmus' : 'B15' },
         { name: 'ref', label: 'Container / invoice no.', hint: 'Leave empty to use the Container column of the file' },
       ],
       ok: 'Load packing list',
     })
-    if (!v) return
-    await load(file, v.plant, v.ref || '')
+    matchNames(r, file, sent?.ref || '')
+  }
+
+  /** A supplier invoice with names never seen before comes back with the lines to match first. */
+  function matchNames(r, file, ref) {
+    if (r?.needs_match) setMatch({ ...r, file, ref, rows: r.lines.map((l) => ({ ...l, key: null, factor: '' })) })
   }
 
   async function load(file, plant, ref) {
     setBusy(true)
     const r = await run(() => api.upload(`/uploads/packing-${plant}?ref=${encodeURIComponent(ref)}`, file))
     setBusy(false)
-    if (r?.needs_match) setMatch({ ...r, file, ref, rows: r.lines.map((l) => ({ ...l, key: null, factor: '' })) })
+    matchNames(r, file, ref)
   }
 
   async function savedNames() {
@@ -101,11 +139,11 @@ export function Inward() {
   }
 
   async function receive(r) {
-    const v = await ask({
+    await ask({
+      send: (v) => api.post(`/requests/${r.no}/receive`, v),
       title: `Receive ${r.no}`, text: `${fmt(r.qty)} ${r.unit} ${r.name} sent to ${r.plant}. Enter what passed inspection; the rest is written off.`,
       fields: [{ name: 'qty', label: `Accepted${r.unit ? ` (${r.unit})` : ''}`, type: 'number', value: r.qty, min: 0, max: r.qty }], ok: 'Receive',
     })
-    if (v) run(() => api.post(`/requests/${r.no}/receive`, v))
   }
 
   return (
@@ -115,7 +153,7 @@ export function Inward() {
         && contains(q, r.no, r.name, r.plant))
       return (
         <>
-          <Head title="Material inward" text="Requests from Planning: ship them from the central store, then receive them at the plant. When a container is loaded, upload its packing list instead of pressing Ship, so short loads are tracked." >
+          <Head title="Material inward" text="Material for each plant, and finished packs coming back from Cosmus. When a container is loaded, upload its packing list instead of pressing Ship, so short loads are tracked." >
             {can('move_material') && <Upload label={busy ? 'Reading…' : 'Upload packing list'} disabled={busy} onFile={packing} />}
             <a href={templateUrl('packing')}><button type="button" className="alt">Template</button></a>
             {can('move_material') && <button type="button" className="alt" onClick={savedNames}>Supplier names</button>}
@@ -131,7 +169,8 @@ export function Inward() {
             { label: 'Received', value: fmt(by('Received').length) },
             { label: 'Cancelled', value: fmt(by('Cancelled').length) },
           ]} />
-          <Panel title="Requests" acts={<><Chips value={show} options={['Open', 'Received', 'Cancelled', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}>
+          <Returns />
+          <Panel title="Material requests" note="Ship requests from the central store, then receive them at the plant." acts={<><Chips value={show} options={['Open', 'Received', 'Cancelled', 'All']} onChange={setShow} /><Search value={q} onChange={setQ} /></>}>
             {rows.length ? (
               <div className="scroll"><table>
                 <thead><tr><th>No.</th><th>Plant</th><th>Component</th><th className="n">Qty</th><th>Raised</th><th>Status</th><th /></tr></thead>
@@ -142,8 +181,8 @@ export function Inward() {
                     <td>{when(r.raised_at)}<small>{r.raised_by}</small></td>
                     <td><Pill>{r.status}</Pill>{r.status === 'Received' && <small>{when(r.received_at)}</small>}{r.status === 'In transit' && <small>since {when(r.shipped_at)}</small>}{r.container && <small>Container {r.container}</small>}</td>
                     <td><div className="row-acts">
-                      {can('move_material') && r.status === 'Requested' && <button onClick={() => run(() => api.post(`/requests/${r.no}/ship`))}>Ship</button>}
-                      {can('move_material') && r.status === 'In transit' && <button onClick={() => receive(r)}>Receive</button>}
+                      {can('move_material', r.plant) && r.status === 'Requested' && <button onClick={() => run(() => api.post(`/requests/${r.no}/ship`))}>Ship</button>}
+                      {can('move_material', r.plant) && r.status === 'In transit' && <button onClick={() => receive(r)}>Receive</button>}
                     </div></td>
                   </tr>
                 ))}</tbody>
@@ -256,17 +295,18 @@ export function Finished() {
             { label: 'Held / booked', value: fmt(d.kpis.held) },
             { label: 'Reserved for POs', value: fmt(d.kpis.reserved) },
             { label: 'Packed for DMS orders', value: fmt(d.kpis.to_ship) },
-            { label: 'Packed, awaiting barcode', value: fmt(d.kpis.packed) },
+            { label: 'Awaiting barcode', value: fmt(d.kpis.packed) },
+            { label: 'Still at Cosmus', value: fmt(d.kpis.returning), sub: 'packed, not received back' },
           ]} />
           <Panel title="By FG" acts={<Search value={q} onChange={setQ} />}>
             {rows.length ? (
               <div className="scroll"><table>
-                <thead><tr><th>Plant</th><th>FG INV</th><th>Owner</th><th className="n">Open</th><th className="n">Held</th><th className="n">Reserved</th>
-                  <th className="n">DMS orders</th><th className="n">Awaiting barcode</th><th className="n">Dispatched</th></tr></thead>
+                <thead><tr><th>Made at</th><th>FG INV</th><th>Owner</th><th className="n">Open</th><th className="n">Held</th><th className="n">Reserved</th>
+                  <th className="n">DMS orders</th><th className="n">Awaiting barcode</th><th className="n">Still at Cosmus</th><th className="n">Dispatched</th></tr></thead>
                 <tbody>{rows.map((x) => (
                   <tr key={x.id}><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td><td>{x.po ? `${x.channel} · ${x.po}` : 'Open pool'}</td>
                     <td className="n">{fmt(x.open)}</td><td className="n">{fmt(x.held)}</td><td className="n">{fmt(x.reserved)}</td>
-                    <td className="n">{fmt(x.to_ship)}</td><td className="n">{fmt(x.packed)}</td><td className="n">{fmt(x.dispatched)}</td></tr>
+                    <td className="n">{fmt(x.to_ship)}</td><td className="n">{fmt(x.packed - x.returning)}</td><td className="n">{fmt(x.returning)}</td><td className="n">{fmt(x.dispatched)}</td></tr>
                 ))}</tbody>
               </table></div>
             ) : <Empty>No finished goods yet.</Empty>}
@@ -287,8 +327,7 @@ export function Dispatch() {
   const { run, ask } = useUi()
 
   async function qty(title, text, max, path) {
-    const v = await ask({ title, text, fields: [{ name: 'qty', label: 'Packs to dispatch', type: 'number', value: max, min: 1, max, step: 1 }], ok: 'Dispatch' })
-    if (v) run(() => api.post(path, v))
+    await ask({ send: (v) => api.post(path, v), title, text, fields: [{ name: 'qty', label: 'Packs to dispatch', type: 'number', value: max, min: 1, max, step: 1 }], ok: 'Dispatch' })
   }
 
   const pos = (fg.data?.items || []).filter((x) => x.po && x.reserved > 0)
@@ -310,7 +349,7 @@ export function Dispatch() {
             <thead><tr><th>Order</th><th>Distributor</th><th>FG INV</th><th className="n">Packs</th><th>Placed</th><th /></tr></thead>
             <tbody>{orders.map((o) => (
               <tr key={o.no}><td>{o.no}</td><td>{o.distributor}</td><td><Fg sku={o.sku} name={o.name} /></td><td className="n">{fmt(o.qty)}</td><td>{when(o.placed_at)}</td>
-                <td><div className="row-acts">{can('dispatch') && <button onClick={async () => {
+                <td><div className="row-acts">{can('dispatch', HOME) && <button onClick={async () => {
                   if (await ask({ title: `Dispatch ${o.no}?`, text: `${fmt(o.qty)} packs of ${o.name} to ${o.distributor}.`, ok: 'Dispatch' }))
                     run(() => api.post(`/orders/${o.no}/ship`))
                 }}>Dispatch</button>}</div></td></tr>
@@ -325,7 +364,7 @@ export function Dispatch() {
             <tbody>{pos.map((x) => (
               <tr key={x.id}><td>{x.po}<small>{x.channel}</small></td><td><Fg sku={x.sku} name={x.name} /></td><td className="n">{fmt(x.reserved)}</td>
                 <td className="n">{fmt(x.dispatched)}</td><td className="n">{fmt(x.plan)}</td>
-                <td><div className="row-acts">{can('dispatch') && <button onClick={() => qty(`Dispatch against ${x.po}`, `${x.name} · ${fmt(x.reserved)} packs ready.`, x.reserved, `/plan/${x.id}/dispatch`)}>Dispatch</button>}</div></td></tr>
+                <td><div className="row-acts">{can('dispatch', HOME) && <button onClick={() => qty(`Dispatch against ${x.po}`, `${x.name} · ${fmt(x.reserved)} packs ready.`, x.reserved, `/plan/${x.id}/dispatch`)}>Dispatch</button>}</div></td></tr>
             ))}</tbody>
           </table></div>
         ) : <Empty>No PO stock waiting.</Empty>}
@@ -337,7 +376,7 @@ export function Dispatch() {
             <tbody>{books.map((b) => (
               <tr key={b.no}><td>{b.no}</td><td>{b.customer}</td><td><Fg sku={b.sku} name={b.name} /></td><td className="n">{fmt(b.allocated)}</td>
                 <td className="n">{fmt(b.sent)}</td><td className="n">{fmt(b.qty)}</td><td><Pill>{b.type}</Pill></td>
-                <td><div className="row-acts">{can('dispatch') && ready(b) && <button onClick={() => qty(`Dispatch ${b.no}`, `${b.name} for ${b.customer}.`, b.allocated, `/bookings/${b.no}/dispatch`)}>Dispatch</button>}</div></td></tr>
+                <td><div className="row-acts">{can('dispatch', HOME) && ready(b) && <button onClick={() => qty(`Dispatch ${b.no}`, `${b.name} for ${b.customer}.`, b.allocated, `/bookings/${b.no}/dispatch`)}>Dispatch</button>}</div></td></tr>
             ))}</tbody>
           </table></div>
         ) : <Empty>No booked stock waiting.</Empty>}

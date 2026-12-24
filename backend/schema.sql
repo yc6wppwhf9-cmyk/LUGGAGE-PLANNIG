@@ -62,6 +62,15 @@ CREATE TABLE items (
 CREATE INDEX ix_items_sku ON items (sku);
 ALTER TABLE items ENABLE ROW LEVEL SECURITY;
 
+CREATE TABLE login_attempts (
+	id SERIAL NOT NULL, 
+	email VARCHAR(160) NOT NULL, 
+	at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	PRIMARY KEY (id)
+);
+CREATE INDEX ix_login_attempts_email ON login_attempts (email);
+ALTER TABLE login_attempts ENABLE ROW LEVEL SECURITY;
+
 CREATE TABLE materials (
 	id SERIAL NOT NULL, 
 	plant VARCHAR(20) NOT NULL, 
@@ -163,8 +172,9 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 CREATE TABLE bookings (
 	id SERIAL NOT NULL, 
 	no VARCHAR(20) NOT NULL, 
-	item_id INTEGER NOT NULL, 
+	item_id INTEGER, 
 	sku VARCHAR(200), 
+	name VARCHAR(200), 
 	qty INTEGER, 
 	customer VARCHAR(80), 
 	source VARCHAR(20), 
@@ -175,11 +185,13 @@ CREATE TABLE bookings (
 	expires_at TIMESTAMP WITH TIME ZONE, 
 	state VARCHAR(20), 
 	distributor VARCHAR(120), 
+	ref VARCHAR(120), 
 	PRIMARY KEY (id), 
 	UNIQUE (no), 
 	FOREIGN KEY(item_id) REFERENCES items (id) ON DELETE CASCADE
 );
 CREATE INDEX ix_bookings_item_id ON bookings (item_id);
+CREATE INDEX ix_bookings_ref ON bookings (ref);
 ALTER TABLE bookings ENABLE ROW LEVEL SECURITY;
 
 CREATE TABLE lots (
@@ -191,6 +203,7 @@ CREATE TABLE lots (
 	eta VARCHAR(10) NOT NULL, 
 	plant VARCHAR(20), 
 	started_at TIMESTAMP WITH TIME ZONE, 
+	received INTEGER DEFAULT '0' NOT NULL, 
 	PRIMARY KEY (id), 
 	UNIQUE (no), 
 	FOREIGN KEY(item_id) REFERENCES items (id) ON DELETE CASCADE

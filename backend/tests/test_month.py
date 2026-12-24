@@ -138,6 +138,7 @@ async def test_close_month_carries_over(api):
     lot = next(l for l in (await api.ok('viewer', 'GET', '/api/lots'))['rows'] if l['sku'] == 'INV2')
     for _ in range(3):
         await api.ok('production', 'POST', f'/api/lots/{lot["no"]}/move')
+    await api.ok('warehouse', 'POST', f'/api/lots/{lot["no"]}/return', json={'qty': 5})      # made at Cosmus: back to B15 first
     await api.ok('production', 'POST', f'/api/lots/{lot["no"]}/barcode', json={'qty': 5})
     ov = await api.ok('viewer', 'GET', '/api/overview')
     consistent(ov, None)

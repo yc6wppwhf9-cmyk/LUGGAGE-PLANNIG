@@ -18,8 +18,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, insert, select, update
 
 from . import config, db as T, service as S, views as V
-from .auth import check_pw, current_user, dms_key, hash_pw, need, public, token_for
-from .errors import NotFound, UserError
+from .auth import clear_attempts, current_user, dms_key, hash_pw, need, public, sign_in, token_for
+from .errors import Forbidden, NotFound, UserError
 from .parsing import FORMATS, parse_upload
 
 log = logging.getLogger('luggage')
@@ -54,6 +54,11 @@ async def _not_found(request: Request, exc: NotFound):
     return JSONResponse(status_code=404, content={'detail': str(exc)})
 
 
+@app.exception_handler(Forbidden)
+async def _forbidden(request: Request, exc: Forbidden):
+    return JSONResponse(status_code=403, content={'detail': str(exc)})
+
+
 def ok(data):
     return JSONResponse(jsonable_encoder(data))
 
@@ -68,18 +73,13 @@ async def health():
 # ------------------------------------------------------------------ sign in and team
 
 class Login(BaseModel):
-    email: str
-    password: str
+    email: str = Field(max_length=160)
+    password: str = Field(max_length=128)
 
 
 @app.post('/api/auth/login')
 async def login(body: Login):
-    async with T.read() as c:
-        u = await T.one(c, select(T.users).where(T.users.c.email == body.email.strip().lower()))
-    if not u or not check_pw(body.password, u['password_hash']):
-        raise HTTPException(401, 'Wrong email or password.')
-    if not u['active']:
-        raise HTTPException(401, 'This account is switched off. Ask an admin.')
+    u = await sign_in(body.email, body.password)
     return ok({'token': token_for(u), 'user': public(u)})
 
 
@@ -144,6 +144,8 @@ async def edit_user(uid: int, body: UserIn, user=Depends(need('admin'))):
             vals['password_hash'] = hash_pw(body.password)
         await c.execute(update(T.users).where(T.users.c.id == uid).values(**vals))
         await S.log(c, user, f'{body.name} updated')
+    if body.password:  # a new password lets them in at once
+        await clear_attempts(vals['email'])
     return ok({'message': f'{body.name} updated'})
 
 
@@ -274,6 +276,10 @@ class Draft(BaseModel):
     qty: int
 
 
+class Rate(BaseModel):
+    rate: float
+
+
 class Start(BaseModel):
     qty: int
     eta: str
@@ -296,6 +302,11 @@ class BookIn(BaseModel):
 @app.post('/api/plan/{item_id}/draft')
 async def set_draft(item_id: int, body: Draft, user=Depends(need('send_plan'))):
     return ok(await S.set_draft(item_id, body.qty, user))
+
+
+@app.post('/api/plan/{item_id}/rate')
+async def set_rate(item_id: int, body: Rate, user=Depends(need('send_plan'))):
+    return ok(await S.set_rate(item_id, body.rate, user))
 
 
 @app.post('/api/plan/send')
@@ -359,6 +370,21 @@ async def new_request(body: MaterialQty, user=Depends(need('request_material')))
     return ok(await S.request_material(body.plant, body.key, body.qty, user))
 
 
+class Component(BaseModel):
+    plant: str
+    key: str
+
+
+class ShortIn(BaseModel):
+    items: list[Component] = Field(min_length=1, max_length=20000)
+    draft: bool = False
+
+
+@app.post('/api/requests/short')
+async def request_short(body: ShortIn, user=Depends(need('request_material'))):
+    return ok(await S.request_short([(x.plant, x.key) for x in body.items], body.draft, user))
+
+
 @app.post('/api/requests/{no}/cancel')
 async def cancel_request(no: str, user=Depends(need('request_material'))):
     return ok(await S.cancel_request(no, user))
@@ -406,9 +432,18 @@ async def start(item_id: int, body: Start, user=Depends(need('produce'))):
     return ok(await S.start_lot(item_id, body.qty, body.eta, user))
 
 
+class MoveIn(BaseModel):
+    qty: Optional[int] = None  # empty: the whole batch
+
+
 @app.post('/api/lots/{no}/move')
-async def move(no: str, user=Depends(need('produce'))):
-    return ok(await S.move_lot(no, user))
+async def move(no: str, body: Optional[MoveIn] = None, user=Depends(need('produce'))):
+    return ok(await S.move_lot(no, user, body.qty if body else None))
+
+
+@app.post('/api/lots/{no}/return')
+async def return_lot(no: str, body: Qty, user=Depends(need('move_material'))):
+    return ok(await S.return_lot(no, body.qty, user))
 
 
 @app.post('/api/lots/{no}/barcode')
@@ -451,6 +486,11 @@ async def release(no: str, user=Depends(need('book'))):
     return ok(await S.release_booking(no, user))
 
 
+@app.post('/api/bookings/{no}/cancel')
+async def cancel_booking(no: str, user=Depends(need('book'))):
+    return ok(await S.cancel_booking(no, user))
+
+
 @app.post('/api/bookings/{no}/dispatch')
 async def dispatch_booking(no: str, body: Qty, user=Depends(need('dispatch'))):
     return ok(await S.dispatch_booking(no, body.qty, user))
@@ -483,7 +523,8 @@ class DmsOrder(BaseModel):
 class DmsBook(BaseModel):
     sku: str
     qty: int
-    distributor: str = Field(min_length=1, max_length=120)
+    distributor: str = Field(min_length=1, max_length=80)
+    ref: Optional[str] = Field(default=None, max_length=120)  # the DMS booking id: makes retries safe
 
 
 @app.get('/api/dms/stock')
@@ -509,7 +550,12 @@ async def dms_orders(distributor: str, _=Depends(dms_key)):
 
 @app.post('/api/dms/bookings')
 async def dms_book(body: DmsBook, _=Depends(dms_key)):
-    return ok(await S.dms_book(body.sku, body.qty, body.distributor))
+    return ok(await S.dms_book(body.sku, body.qty, body.distributor, body.ref))
+
+
+@app.post('/api/dms/bookings/{no}/cancel')
+async def dms_cancel_booking(no: str, distributor: str, _=Depends(dms_key)):
+    return ok(await S.dms_cancel_booking(no, distributor))
 
 
 @app.get('/api/dms/bookings')

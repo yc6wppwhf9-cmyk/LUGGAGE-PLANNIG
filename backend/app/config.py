@@ -19,6 +19,10 @@ if not SECRET_KEY:
 ALGORITHM = 'HS256'
 TOKEN_HOURS = int(os.environ.get('TOKEN_HOURS', '12'))
 
+# Wrong passwords allowed per email before sign-in pauses, and for how long
+LOGIN_TRIES = 10
+LOGIN_WINDOW_MIN = 15
+
 # Shared secret the DMS sends in X-Luggage-Key
 DMS_KEY = os.environ.get('DMS_KEY', '')
 CORS_ORIGINS = _list('CORS_ORIGINS', 'http://localhost:5173')
@@ -29,6 +33,8 @@ ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '')
 ADMIN_NAME = os.environ.get('ADMIN_NAME', 'Admin')
 
 PLANTS = ['B15', 'Cosmus']
+HOME = 'B15'             # finished goods are barcoded, stored and dispatched here
+JOB_WORKERS = {'Cosmus'}  # outside makers: their packs must come back to HOME before release
 ROLES = ['admin', 'planning', 'warehouse', 'production', 'sales', 'viewer']
 MAX_UPLOAD_MB = int(os.environ.get('MAX_UPLOAD_MB', '15'))
 
