@@ -11,9 +11,9 @@ import {
 const INPUTS = [
   { key: 'bom', kind: 'bom', tpl: 'bom', title: 'Bill of materials', can: 'upload_plan',
     text: 'FG INV · ITEM_NAME · RM INV · DEPARTMENT · COMPONENT NAME · COMPONENT_QUANTITY. Every sheet is read; BASIC, BARCODE and MAKING rows are skipped.' },
-  { key: 'stock_B15', kind: 'stock-B15', tpl: 'stock', title: 'B15 stock', can: 'upload_stock',
+  { key: 'stock_B15', plant: 'B15', kind: 'stock-B15', tpl: 'stock', title: 'B15 stock', can: 'upload_stock',
     text: 'Component Code · Component · Unit · Available. Before the month starts this is opening stock; after, it is a stock count.' },
-  { key: 'stock_Cosmus', kind: 'stock-Cosmus', tpl: 'stock', title: 'Cosmus stock', can: 'upload_stock',
+  { key: 'stock_Cosmus', plant: 'Cosmus', kind: 'stock-Cosmus', tpl: 'stock', title: 'Cosmus stock', can: 'upload_stock',
     text: 'Same format as B15. Only components the plan uses are tracked.' },
   { key: 'plan', kind: 'plan', tpl: 'plan', title: 'Production plan', can: 'upload_plan',
     text: 'Plant · FG INV · Planned packs, optional Channel · PO · Rate. Lines without a PO go to the DMS open pool.' },
@@ -61,7 +61,7 @@ export function Inputs() {
                     </div>
                     {info ? <small>✓ {info.file} · {fmt(info.rows)} rows · {when(info.at)} by {info.by}</small> : <small>Not loaded yet</small>}
                     <div className="acts">
-                      {can(inp.can) && (
+                      {can(inp.can, ...(inp.plant ? [inp.plant] : [])) && (
                         <Upload label={busy === inp.key ? 'Reading…' : info ? 'Replace' : 'Upload'} disabled={locked || !!busy}
                           onFile={(f) => send(inp, f)} />
                       )}

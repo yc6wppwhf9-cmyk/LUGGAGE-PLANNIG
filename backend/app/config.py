@@ -19,6 +19,10 @@ if not SECRET_KEY:
 ALGORITHM = 'HS256'
 TOKEN_HOURS = int(os.environ.get('TOKEN_HOURS', '12'))
 
+# Wrong passwords allowed per email before sign-in pauses, and for how long
+LOGIN_TRIES = 10
+LOGIN_WINDOW_MIN = 15
+
 # Shared secret the DMS sends in X-Luggage-Key
 DMS_KEY = os.environ.get('DMS_KEY', '')
 CORS_ORIGINS = _list('CORS_ORIGINS', 'http://localhost:5173')

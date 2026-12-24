@@ -38,7 +38,7 @@ export function Stock() {
           ]} />
           <Panel title="Components" acts={<>
             <Search value={q} onChange={setQ} placeholder="Component or code" />
-            {can('upload_stock') && <Upload label={busy ? 'Reading…' : `Upload ${plant} stock count`} disabled={busy}
+            {can('upload_stock', plant) && <Upload label={busy ? 'Reading…' : `Upload ${plant} stock count`} disabled={busy}
               onFile={async (f) => { setBusy(true); await run(() => api.upload(`/uploads/stock-${plant}`, f)); setBusy(false) }} />}
             <a href={templateUrl('stock')}><button type="button" className="alt">Template</button></a>
           </>} note="A stock count sets on-hand for each component in the file. Components not in the file keep their figure.">
@@ -49,7 +49,7 @@ export function Stock() {
                   <tr key={m.key}><td><b>{m.name}</b><small>{m.code || '—'}</small></td><td>{m.unit || '—'}</td>
                     <td className="n" style={m.on_hand < 0 ? { color: 'var(--bad)' } : undefined}>{fmt(m.on_hand)}</td>
                     <td className="n">{fmt(m.in_transit)}</td><td className="n">{fmt(m.need)}</td><td><Pill>{m.status}</Pill></td>
-                    <td><div className="row-acts">{can('move_material') && <button className="alt" onClick={() => receipt(m)}>Receipt</button>}</div></td></tr>
+                    <td><div className="row-acts">{can('move_material', m.plant) && <button className="alt" onClick={() => receipt(m)}>Receipt</button>}</div></td></tr>
                 ))}</tbody>
               </table></div>
             ) : <Empty>{all.length ? 'Nothing matches.' : `No stock loaded for ${plant} yet.`}</Empty>}
@@ -103,8 +103,8 @@ export function Inward() {
                     <td>{when(r.raised_at)}<small>{r.raised_by}</small></td>
                     <td><Pill>{r.status}</Pill>{r.status === 'Received' && <small>{when(r.received_at)}</small>}{r.status === 'In transit' && <small>since {when(r.shipped_at)}</small>}</td>
                     <td><div className="row-acts">
-                      {can('move_material') && r.status === 'Requested' && <button onClick={() => run(() => api.post(`/requests/${r.no}/ship`))}>Ship</button>}
-                      {can('move_material') && r.status === 'In transit' && <button onClick={() => receive(r)}>Receive</button>}
+                      {can('move_material', r.plant) && r.status === 'Requested' && <button onClick={() => run(() => api.post(`/requests/${r.no}/ship`))}>Ship</button>}
+                      {can('move_material', r.plant) && r.status === 'In transit' && <button onClick={() => receive(r)}>Receive</button>}
                     </div></td>
                   </tr>
                 ))}</tbody>
@@ -184,10 +184,10 @@ export function Dispatch() {
       <Panel title="Distributor orders (DMS)">
         {orders.length ? (
           <div className="scroll"><table>
-            <thead><tr><th>Order</th><th>Distributor</th><th>FG INV</th><th className="n">Packs</th><th>Placed</th><th /></tr></thead>
+            <thead><tr><th>Order</th><th>Plant</th><th>Distributor</th><th>FG INV</th><th className="n">Packs</th><th>Placed</th><th /></tr></thead>
             <tbody>{orders.map((o) => (
-              <tr key={o.no}><td>{o.no}</td><td>{o.distributor}</td><td><Fg sku={o.sku} name={o.name} /></td><td className="n">{fmt(o.qty)}</td><td>{when(o.placed_at)}</td>
-                <td><div className="row-acts">{can('dispatch') && <button onClick={async () => {
+              <tr key={o.no}><td>{o.no}</td><td>{o.plants.join(' + ')}</td><td>{o.distributor}</td><td><Fg sku={o.sku} name={o.name} /></td><td className="n">{fmt(o.qty)}</td><td>{when(o.placed_at)}</td>
+                <td><div className="row-acts">{can('dispatch', ...o.plants) && <button onClick={async () => {
                   if (await ask({ title: `Dispatch ${o.no}?`, text: `${fmt(o.qty)} packs of ${o.name} to ${o.distributor}.`, ok: 'Dispatch' }))
                     run(() => api.post(`/orders/${o.no}/ship`))
                 }}>Dispatch</button>}</div></td></tr>
@@ -198,11 +198,11 @@ export function Dispatch() {
       <Panel title="Customer POs">
         {pos.length ? (
           <div className="scroll"><table>
-            <thead><tr><th>PO</th><th>FG INV</th><th className="n">Ready</th><th className="n">Dispatched</th><th className="n">Plan</th><th /></tr></thead>
+            <thead><tr><th>PO</th><th>Plant</th><th>FG INV</th><th className="n">Ready</th><th className="n">Dispatched</th><th className="n">Plan</th><th /></tr></thead>
             <tbody>{pos.map((x) => (
-              <tr key={x.id}><td>{x.po}<small>{x.channel}</small></td><td><Fg sku={x.sku} name={x.name} /></td><td className="n">{fmt(x.reserved)}</td>
+              <tr key={x.id}><td>{x.po}<small>{x.channel}</small></td><td>{x.plant}</td><td><Fg sku={x.sku} name={x.name} /></td><td className="n">{fmt(x.reserved)}</td>
                 <td className="n">{fmt(x.dispatched)}</td><td className="n">{fmt(x.plan)}</td>
-                <td><div className="row-acts">{can('dispatch') && <button onClick={() => qty(`Dispatch against ${x.po}`, `${x.name} · ${fmt(x.reserved)} packs ready.`, x.reserved, `/plan/${x.id}/dispatch`)}>Dispatch</button>}</div></td></tr>
+                <td><div className="row-acts">{can('dispatch', x.plant) && <button onClick={() => qty(`Dispatch against ${x.po}`, `${x.name} · ${fmt(x.reserved)} packs ready.`, x.reserved, `/plan/${x.id}/dispatch`)}>Dispatch</button>}</div></td></tr>
             ))}</tbody>
           </table></div>
         ) : <Empty>No PO stock waiting.</Empty>}
@@ -210,11 +210,11 @@ export function Dispatch() {
       <Panel title="Customer bookings" note="Holds must be confirmed as bookings by Sales before they can be dispatched.">
         {books.length ? (
           <div className="scroll"><table>
-            <thead><tr><th>Booking</th><th>Customer</th><th>FG INV</th><th className="n">Ready</th><th className="n">Sent</th><th className="n">Booked</th><th>Type</th><th /></tr></thead>
+            <thead><tr><th>Booking</th><th>Plant</th><th>Customer</th><th>FG INV</th><th className="n">Ready</th><th className="n">Sent</th><th className="n">Booked</th><th>Type</th><th /></tr></thead>
             <tbody>{books.map((b) => (
-              <tr key={b.no}><td>{b.no}</td><td>{b.customer}</td><td><Fg sku={b.sku} name={b.name} /></td><td className="n">{fmt(b.allocated)}</td>
+              <tr key={b.no}><td>{b.no}</td><td>{b.plant}</td><td>{b.customer}</td><td><Fg sku={b.sku} name={b.name} /></td><td className="n">{fmt(b.allocated)}</td>
                 <td className="n">{fmt(b.sent)}</td><td className="n">{fmt(b.qty)}</td><td><Pill>{b.type}</Pill></td>
-                <td><div className="row-acts">{can('dispatch') && ready(b) && <button onClick={() => qty(`Dispatch ${b.no}`, `${b.name} for ${b.customer}.`, b.allocated, `/bookings/${b.no}/dispatch`)}>Dispatch</button>}</div></td></tr>
+                <td><div className="row-acts">{can('dispatch', b.plant) && ready(b) && <button onClick={() => qty(`Dispatch ${b.no}`, `${b.name} for ${b.customer}.`, b.allocated, `/bookings/${b.no}/dispatch`)}>Dispatch</button>}</div></td></tr>
             ))}</tbody>
           </table></div>
         ) : <Empty>No booked stock waiting.</Empty>}

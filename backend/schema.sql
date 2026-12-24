@@ -61,6 +61,15 @@ CREATE TABLE items (
 CREATE INDEX ix_items_sku ON items (sku);
 ALTER TABLE items ENABLE ROW LEVEL SECURITY;
 
+CREATE TABLE login_attempts (
+	id SERIAL NOT NULL, 
+	email VARCHAR(160) NOT NULL, 
+	at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	PRIMARY KEY (id)
+);
+CREATE INDEX ix_login_attempts_email ON login_attempts (email);
+ALTER TABLE login_attempts ENABLE ROW LEVEL SECURITY;
+
 CREATE TABLE materials (
 	id SERIAL NOT NULL, 
 	plant VARCHAR(20) NOT NULL, 

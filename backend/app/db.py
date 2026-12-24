@@ -28,6 +28,10 @@ users = Table('users', md,
               Column('password_hash', String(100), nullable=False),
               Column('last_seen', TS))
 
+login_attempts = Table('login_attempts', md,
+                       Column('id', Integer, primary_key=True), Column('email', String(160), nullable=False, index=True),
+                       Column('at', TS, nullable=False))
+
 meta = Table('meta', md, Column('key', String(40), primary_key=True), Column('value', J, nullable=False))
 
 counters = Table('counters', md, Column('name', String(40), primary_key=True), Column('n', Integer, nullable=False))

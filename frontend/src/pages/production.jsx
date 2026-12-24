@@ -56,7 +56,7 @@ export function Start() {
                     <td className="n" style={{ color: x.to_start && x.can_make < x.to_start ? 'var(--bad)' : undefined, fontWeight: 600 }}>{fmt(x.can_make)}</td>
                     <td style={{ whiteSpace: 'normal', maxWidth: 240 }}><small>{x.to_start ? x.limited_by.slice(0, 2).join(', ') + (x.limited_by.length > 2 ? ` +${x.limited_by.length - 2}` : '') : '—'}</small></td>
                     <td className="n">{fmt(x.in_process)}</td><td className="n">{fmt(x.produced)}</td>
-                    <td><div className="row-acts">{can('produce') && x.to_start > 0 && (
+                    <td><div className="row-acts">{can('produce', x.plant) && x.to_start > 0 && (
                       <button disabled={!x.can_make} onClick={() => start(x)} title={x.can_make ? '' : 'Not enough material'}>Start</button>
                     )}</div></td>
                   </tr>
@@ -104,7 +104,7 @@ export function Wip() {
                         <div className="row"><b>{l.no}</b>{l.eta < now ? <Pill tone="bad">Due {day(l.eta)}</Pill> : <span>Due {day(l.eta)}</span>}</div>
                         <div><b>{l.sku}</b><small>{l.name}</small></div>
                         <div className="row"><span>{fmt(l.qty)} packs · {l.plant}</span><span>{l.goes_to}</span></div>
-                        {can('produce') && <button className="alt" onClick={() => run(() => api.post(`/lots/${l.no}/move`))}>Move to {d.stages[i + 1]}</button>}
+                        {can('produce', l.plant) && <button className="alt" onClick={() => run(() => api.post(`/lots/${l.no}/move`))}>Move to {d.stages[i + 1]}</button>}
                       </div>
                     ))}
                     {!ls.length && <small style={{ padding: '4px' }}>Nothing here.</small>}
@@ -138,7 +138,7 @@ export function Release() {
                 <thead><tr><th>Batch</th><th>Plant</th><th>FG INV</th><th className="n">Packs</th><th>Goes to</th><th /></tr></thead>
                 <tbody>{rows.map((l) => (
                   <tr key={l.no}><td>{l.no}</td><td>{l.plant}</td><td><Fg sku={l.sku} name={l.name} /></td><td className="n">{fmt(l.qty)}</td><td>{l.owner}</td>
-                    <td><div className="row-acts">{can('produce') && <button onClick={async () => {
+                    <td><div className="row-acts">{can('produce', l.plant) && <button onClick={async () => {
                       const v = await ask({ title: `Barcode ${l.no}`, text: `${l.name} · ${fmt(l.qty)} packs packed. Release part of it if only some are barcoded.`,
                         fields: [{ name: 'qty', label: 'Packs barcoded', type: 'number', value: l.qty, min: 1, max: l.qty, step: 1 }], ok: 'Release' })
                       if (v) run(() => api.post(`/lots/${l.no}/barcode`, v))

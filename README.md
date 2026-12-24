@@ -59,6 +59,10 @@ The first start creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. That on
 | viewer | look only |
 | admin | everything, plus team, settings and opening a new month |
 
+Warehouse and Production people can be set to one plant (**Admin → Team → Plant**). They then see both plants but change only their own: stock counts, material, batches and dispatch. Set people who ship from the central store, or ship DMS orders filled from both plants, to **Both**. Planning, Sales and Admin always work across both.
+
+After 10 wrong passwords for an email, sign-in for it pauses for up to 15 minutes. An admin can end that at once by setting a new password.
+
 ## 3. Web app (`frontend/`)
 
 ```bash

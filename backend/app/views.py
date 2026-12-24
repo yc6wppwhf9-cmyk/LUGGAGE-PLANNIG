@@ -126,7 +126,7 @@ async def bookings():
     out = []
     for b in bs:
         x = s.items.get(b['item_id'], {})
-        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'sku': b['sku'], 'name': x.get('name') or b['name'] or '',
+        out.append({'no': b['no'], 'item_id': _id(b['item_id']), 'plant': x.get('plant'), 'sku': b['sku'], 'name': x.get('name') or b['name'] or '',
                     'customer': b['customer'], 'source': b['source'], 'type': b['type'], 'qty': b['qty'],
                     'allocated': b['allocated'], 'sent': b.get('sent', 0), 'state': b['state'],
                     'expires_at': b.get('expires_at'), 'created_at': b['created_at'], 'distributor': b.get('distributor')})
@@ -136,7 +136,9 @@ async def bookings():
 async def orders():
     async with read() as c:
         rs = await fetch(c, select(T.orders).order_by(T.orders.c.id.desc()))
-    return {'rows': [{k: v for k, v in o.items() if k not in ('id', 'lines', 'ref')} for o in rs]}
+        plant = {x['id']: x['plant'] for x in await fetch(c, select(T.items.c.id, T.items.c.plant))}
+    return {'rows': [{**{k: v for k, v in o.items() if k not in ('id', 'lines', 'ref')},
+                      'plants': sorted({plant[l['item_id']] for l in o['lines'] if l['item_id'] in plant})} for o in rs]}
 
 
 async def dms_stock():

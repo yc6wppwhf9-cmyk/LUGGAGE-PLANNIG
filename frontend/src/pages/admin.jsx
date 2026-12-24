@@ -98,7 +98,7 @@ export function Team() {
         { name: 'name', label: 'Name', value: u?.name || '', required: true },
         { name: 'email', label: 'Email', type: 'email', value: u?.email || '', required: true },
         { name: 'role', label: 'Role', options: ROLES.map((r) => ({ value: r, label: ROLE_LABEL[r] })), value: u?.role || 'viewer' },
-        { name: 'plant', label: 'Plant', options: ['Both', 'B15', 'Cosmus'], value: u?.plant || 'Both' },
+        { name: 'plant', label: 'Plant', options: ['Both', 'B15', 'Cosmus'], value: u?.plant || 'Both', hint: 'Warehouse and Production can change only this plant. Other roles work across both.' },
         { name: 'password', label: u ? 'New password (leave blank to keep)' : 'Password', type: 'password', autoComplete: 'new-password', required: !u, hint: 'At least 8 characters.' },
         { name: 'active', label: 'Can sign in', type: 'checkbox', value: u ? u.active : true },
       ], ok: u ? 'Save' : 'Add',

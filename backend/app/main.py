@@ -18,8 +18,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, insert, select, update
 
 from . import config, db as T, service as S, views as V
-from .auth import check_pw, current_user, dms_key, hash_pw, need, public, token_for
-from .errors import Conflict, NotFound, UserError
+from .auth import clear_attempts, current_user, dms_key, hash_pw, need, public, sign_in, token_for
+from .errors import Conflict, Forbidden, NotFound, UserError
 from .parsing import FORMATS, parse_upload
 
 log = logging.getLogger('luggage')
@@ -59,6 +59,11 @@ async def _conflict(request: Request, exc: Conflict):
     return JSONResponse(status_code=409, content={'detail': str(exc)})
 
 
+@app.exception_handler(Forbidden)
+async def _forbidden(request: Request, exc: Forbidden):
+    return JSONResponse(status_code=403, content={'detail': str(exc)})
+
+
 def ok(data):
     return JSONResponse(jsonable_encoder(data))
 
@@ -73,18 +78,13 @@ async def health():
 # ------------------------------------------------------------------ sign in and team
 
 class Login(BaseModel):
-    email: str
-    password: str
+    email: str = Field(max_length=160)
+    password: str = Field(max_length=128)
 
 
 @app.post('/api/auth/login')
 async def login(body: Login):
-    async with T.read() as c:
-        u = await T.one(c, select(T.users).where(T.users.c.email == body.email.strip().lower()))
-    if not u or not check_pw(body.password, u['password_hash']):
-        raise HTTPException(401, 'Wrong email or password.')
-    if not u['active']:
-        raise HTTPException(401, 'This account is switched off. Ask an admin.')
+    u = await sign_in(body.email, body.password)
     return ok({'token': token_for(u), 'user': public(u)})
 
 
@@ -149,6 +149,8 @@ async def edit_user(uid: int, body: UserIn, user=Depends(need('admin'))):
             vals['password_hash'] = hash_pw(body.password)
         await c.execute(update(T.users).where(T.users.c.id == uid).values(**vals))
         await S.log(c, user, f'{body.name} updated')
+    if body.password:  # a new password lets them in at once
+        await clear_attempts(vals['email'])
     return ok({'message': f'{body.name} updated'})
 
 

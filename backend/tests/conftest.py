@@ -5,7 +5,7 @@ import os
 
 os.environ.setdefault('DATABASE_URL', os.environ.get('TEST_DATABASE_URL', 'postgresql://postgres@localhost:5433/luggage_test'))
 os.environ['DMS_KEY'] = 'test-dms-key'
-os.environ['SECRET_KEY'] = 'test-secret'
+os.environ['SECRET_KEY'] = 'test-secret-long-enough-for-hs256-keys'
 
 import httpx  # noqa: E402
 import pytest_asyncio  # noqa: E402
